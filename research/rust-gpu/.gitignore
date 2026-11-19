@@ -1,0 +1,4 @@
+rust/target/
+metal/host
+*.bin
+*.secret

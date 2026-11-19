@@ -1,0 +1,15 @@
+[package]
+name = "rustbench"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ed25519-dalek = "3.0.0"
+curve25519-dalek = "5.0.0"
+sha2 = "0.11"
+getrandom = "0.3"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
