@@ -247,3 +247,136 @@ pub fn stderr_is_char_device() -> bool {
 pub fn effective_uid() -> Option<u32> {
     imp::effective_uid()
 }
+
+// ---------------------------------------------------------------------------
+// Process signals (P3-04). Keep this block self-contained: the Windows source
+// (P3-03) replaces `install` below and nothing else.
+// ---------------------------------------------------------------------------
+
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::time::Duration;
+
+/// The three events Go's `signal.Notify(os.Interrupt, SIGTERM, SIGHUP)` reports.
+/// On Windows Ctrl-C and Ctrl-Break are `Interrupt`; close, logoff and shutdown
+/// are `Terminate`; `Hangup` never occurs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessSignal {
+    Interrupt,
+    Terminate,
+    Hangup,
+}
+
+/// Go's `make(chan os.Signal, 16)`.
+const SIGNAL_QUEUE_LEN: usize = 16;
+
+enum Item {
+    Signal(ProcessSignal),
+    /// Ends a blocked wait without a signal (see [`SignalWaker`]).
+    Wake,
+}
+
+/// The producing end of a [`SignalStream`]. A source (the Unix signal thread,
+/// the Windows console handler) calls [`SignalSink::push`]; it never blocks,
+/// never allocates, and drops the event when 16 are already queued, like Go's
+/// non-blocking `Notify` send. That makes it safe to call from a handler that
+/// must not wait for the program.
+#[derive(Clone)]
+pub struct SignalSink(SyncSender<Item>);
+
+impl SignalSink {
+    pub fn push(&self, signal: ProcessSignal) {
+        match self.0.try_send(Item::Signal(signal)) {
+            Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
+        }
+    }
+}
+
+/// Ends a blocked [`SignalStream::recv_timeout`] early, from another thread.
+#[derive(Clone)]
+pub struct SignalWaker(SyncSender<Item>);
+
+impl SignalWaker {
+    pub fn wake(&self) {
+        // A full queue means the reader has events to read and will look
+        // again anyway.
+        match self.0.try_send(Item::Wake) {
+            Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
+        }
+    }
+}
+
+/// Process signals in arrival order. One consumer reads it; events that
+/// arrive while 16 are already queued are dropped.
+pub struct SignalStream {
+    rx: Receiver<Item>,
+    // Kept so the channel never disconnects while the stream exists.
+    tx: SyncSender<Item>,
+}
+
+/// A connected sink and stream, with no operating-system source. Sources use
+/// it internally; tests use it to feed a stream by hand.
+#[must_use]
+pub fn signal_channel() -> (SignalSink, SignalStream) {
+    let (tx, rx) = mpsc::sync_channel(SIGNAL_QUEUE_LEN);
+    (SignalSink(tx.clone()), SignalStream { rx, tx })
+}
+
+impl SignalStream {
+    /// The next queued signal, if any, without waiting.
+    #[must_use]
+    pub fn try_recv(&self) -> Option<ProcessSignal> {
+        // A wake-up marker is not a signal: skip it.
+        while let Ok(item) = self.rx.try_recv() {
+            if let Item::Signal(signal) = item {
+                return Some(signal);
+            }
+        }
+        None
+    }
+
+    /// Waits up to `timeout` for a signal. `None` means the time ran out or a
+    /// [`SignalWaker`] ended the wait; the caller checks its own state.
+    #[must_use]
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<ProcessSignal> {
+        match self.rx.recv_timeout(timeout) {
+            Ok(Item::Signal(signal)) => Some(signal),
+            Ok(Item::Wake) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                None
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn waker(&self) -> SignalWaker {
+        SignalWaker(self.tx.clone())
+    }
+}
+
+/// Starts delivering SIGINT, SIGTERM and SIGHUP (Unix) or console control
+/// events (Windows) to the returned stream. Call it once, from `main`'s run
+/// path, never from a test that shares its process with other tests: the
+/// handlers are process-wide. Unix keeps SIGPIPE ignored, as the Rust runtime
+/// leaves it, so a write to a closed pipe is an `EPIPE` error.
+pub fn subscribe_signals() -> io::Result<SignalStream> {
+    let (sink, stream) = signal_channel();
+    install(sink)?;
+    Ok(stream)
+}
+
+#[cfg(unix)]
+fn install(sink: SignalSink) -> io::Result<()> {
+    unix::install_signals(sink)
+}
+
+/// Placeholder for P3-03, which replaces it with a `SetConsoleCtrlHandler`
+/// source in `windows/console.rs` (see `WINDOWS.md`). It compiles and
+/// delivers nothing, so on Windows a run cannot be cancelled by Ctrl-C until
+/// then.
+#[cfg(windows)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "same signature as the real source P3-03 adds"
+)]
+fn install(_sink: SignalSink) -> io::Result<()> {
+    Ok(())
+}
