@@ -1,0 +1,328 @@
+//! The candidate generator: one worker's source of identities.
+//!
+//! Port of the entropy handling in `search.go` `(*searcher).worker`. A
+//! generator is a pure state machine over an [`EntropySource`]:
+//!
+//! * the first candidate of a segment takes 64 fresh bytes and derives the
+//!   whole identity (`deriveCandidate`);
+//! * every further candidate of that segment takes 32 fresh bytes, which
+//!   replace the Ed25519 seed (`rederiveSigningHalf`), so the X25519 half is
+//!   shared inside a segment;
+//! * after `length` candidates the next one starts a new segment.
+//!
+//! Independent mode is a segment length of 1, so every candidate takes 64
+//! bytes. The bytes drawn for a candidate are exactly Go's.
+//!
+//! The generator owns one identity slot, one input buffer and one seed
+//! buffer, so a candidate allocates nothing. Everything secret is wiped on
+//! error and on drop.
+//!
+//! ```compile_fail,E0277
+//! fn needs<T: Clone>() {}
+//! needs::<lxmf_vanity_core::generator::CandidateGenerator>();
+//! ```
+//!
+//! ```compile_fail,E0277
+//! fn needs<T: std::fmt::Debug>() {}
+//! needs::<lxmf_vanity_core::generator::CandidateGenerator>();
+//! ```
+
+use core::fmt;
+
+use zeroize::Zeroize;
+
+use crate::entropy::{EntropyError, EntropySource};
+use crate::identity::{CandidateInput, Identity};
+
+/// Go's `defaultSegmentLength` (`1 << 16`).
+pub const DEFAULT_SEGMENT_LENGTH: u32 = 1 << 16;
+
+/// How candidates share entropy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Every candidate draws 64 fresh bytes (segment length 1).
+    Independent,
+    /// `length` candidates share one X25519 half. The production length is
+    /// [`DEFAULT_SEGMENT_LENGTH`]; zero is rejected.
+    Segmented { length: u32 },
+}
+
+/// A segment length of zero. The text is Go's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidSegmentLength;
+
+impl fmt::Display for InvalidSegmentLength {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("segment length must be positive")
+    }
+}
+
+impl std::error::Error for InvalidSegmentLength {}
+
+impl Mode {
+    /// The number of candidates per segment, at least 1.
+    pub fn segment_length(self) -> Result<u32, InvalidSegmentLength> {
+        match self {
+            Mode::Independent => Ok(1),
+            Mode::Segmented { length: 0 } => Err(InvalidSegmentLength),
+            Mode::Segmented { length } => Ok(length),
+        }
+    }
+}
+
+/// The entropy source failed. Go wraps the reader's error the same way.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenerateError(EntropyError);
+
+impl GenerateError {
+    /// The source's own error.
+    #[must_use]
+    pub fn entropy(&self) -> &EntropyError {
+        &self.0
+    }
+}
+
+impl fmt::Display for GenerateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "secure random source failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for GenerateError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// One worker's candidate source. Holds secrets: no `Debug`, `Clone` or
+/// serialization, and everything is wiped when it is dropped.
+pub struct CandidateGenerator {
+    segment_length: u32,
+    /// Candidates still to come from the current segment. 0 means the next
+    /// candidate starts a new one.
+    left: u32,
+    /// Receives the 64 bytes of a segment start; wiped right after use.
+    input: CandidateInput,
+    /// Receives the 32 bytes of a later candidate; wiped right after use.
+    seed: [u8; 32],
+    /// The current candidate. Before the first one, and after a wipe, it is
+    /// the identity of an all-zero input, which holds no secret.
+    slot: Identity,
+}
+
+impl CandidateGenerator {
+    /// Fails only for `Segmented { length: 0 }`.
+    pub fn new(mode: Mode) -> Result<Self, InvalidSegmentLength> {
+        Ok(Self {
+            segment_length: mode.segment_length()?,
+            left: 0,
+            input: CandidateInput::zeroed(),
+            seed: [0; 32],
+            slot: Self::blank(),
+        })
+    }
+
+    fn blank() -> Identity {
+        Identity::derive(&CandidateInput::zeroed())
+    }
+
+    /// Produces the next candidate and returns it, borrowed from the slot, so
+    /// it is valid until the next call. Does not allocate.
+    ///
+    /// On an entropy error everything that was partly filled is wiped, the
+    /// generator forgets its segment (the next call draws 64 fresh bytes) and
+    /// the error is returned. Nothing is counted as a candidate.
+    pub fn next(&mut self, source: &dyn EntropySource) -> Result<&Identity, GenerateError> {
+        match self.left.checked_sub(1) {
+            None => {
+                if let Err(error) = source.fill(self.input.as_mut_bytes()) {
+                    return Err(self.fail(error));
+                }
+                self.slot = Identity::derive(&self.input);
+                self.input.as_mut_bytes().zeroize();
+                self.left = self.segment_length.saturating_sub(1);
+            }
+            Some(rest) => {
+                // Go reads the seed straight into the identity; the seed
+                // buffer is the one extra copy, wiped right after.
+                if let Err(error) = source.fill(&mut self.seed) {
+                    return Err(self.fail(error));
+                }
+                self.slot.rederive_signing_half(&self.seed);
+                self.seed.zeroize();
+                self.left = rest;
+            }
+        }
+        Ok(&self.slot)
+    }
+
+    /// Moves the current candidate out to the caller, who owns and must wipe
+    /// it, and wipes the slot. The next call starts a new segment, because
+    /// the slot no longer holds the segment's X25519 half.
+    #[must_use]
+    pub fn take_winner(&mut self) -> Identity {
+        self.left = 0;
+        core::mem::replace(&mut self.slot, Self::blank())
+    }
+
+    fn fail(&mut self, error: EntropyError) -> GenerateError {
+        self.wipe();
+        GenerateError(error)
+    }
+
+    /// Wipes every buffer and forgets the segment.
+    fn wipe(&mut self) {
+        self.left = 0;
+        self.input.as_mut_bytes().zeroize();
+        self.seed.zeroize();
+        // The old slot wipes itself when it is dropped by the assignment.
+        self.slot = Self::blank();
+    }
+}
+
+impl Drop for CandidateGenerator {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    /// Fills with `fill` bytes, or fails after writing a prefix.
+    struct Source {
+        fill: u8,
+        fail: AtomicBool,
+        partial: usize,
+    }
+
+    impl Source {
+        fn new(fill: u8) -> Self {
+            Self {
+                fill,
+                fail: AtomicBool::new(false),
+                partial: 0,
+            }
+        }
+    }
+
+    impl EntropySource for Source {
+        fn fill(&self, buf: &mut [u8]) -> Result<(), EntropyError> {
+            if self.fail.load(Ordering::Relaxed) {
+                let n = self.partial.min(buf.len());
+                buf[..n].fill(self.fill);
+                return Err(EntropyError::new("injected random failure"));
+            }
+            buf.fill(self.fill);
+            Ok(())
+        }
+    }
+
+    fn blank_file() -> [u8; 64] {
+        let mut file = [0; 64];
+        Generator::blank().private_file_bytes(&mut file);
+        file
+    }
+
+    type Generator = CandidateGenerator;
+
+    #[test]
+    fn zero_segment_length_is_rejected_with_gos_text() {
+        let error = Generator::new(Mode::Segmented { length: 0 }).err();
+        assert_eq!(error, Some(InvalidSegmentLength));
+        assert_eq!(
+            InvalidSegmentLength.to_string(),
+            "segment length must be positive"
+        );
+        assert_eq!(Mode::Independent.segment_length(), Ok(1));
+        assert_eq!(
+            Mode::Segmented { length: 65_536 }.segment_length(),
+            Ok(DEFAULT_SEGMENT_LENGTH)
+        );
+    }
+
+    #[test]
+    fn error_text_wraps_the_source_error_like_go() {
+        let error = GenerateError(EntropyError::new("injected random failure"));
+        assert_eq!(
+            error.to_string(),
+            "secure random source failed: injected random failure"
+        );
+    }
+
+    // Go: TestIndependentEntropyAccountingAndPartialFailures
+    #[test]
+    fn partial_fill_is_wiped_on_failure_at_a_segment_start() {
+        for partial in [0, 1, 31, 63] {
+            let mut generator = Generator::new(Mode::Segmented { length: 4 }).unwrap();
+            let mut source = Source::new(0xee);
+            source.partial = partial;
+            source.fail.store(true, Ordering::Relaxed);
+            assert!(generator.next(&source).is_err());
+            assert_eq!(generator.input.as_bytes(), &[0; 64], "partial {partial}");
+            assert_eq!(generator.left, 0);
+        }
+    }
+
+    #[test]
+    fn partial_seed_is_wiped_and_the_segment_forgotten_on_failure() {
+        for partial in [0, 1, 31] {
+            let mut generator = Generator::new(Mode::Segmented { length: 4 }).unwrap();
+            let mut source = Source::new(0xee);
+            assert!(generator.next(&source).is_ok());
+            assert_eq!(generator.left, 3);
+            source.partial = partial;
+            source.fail.store(true, Ordering::Relaxed);
+            assert!(generator.next(&source).is_err());
+            assert_eq!(generator.seed, [0; 32], "partial {partial}");
+            assert_eq!(generator.left, 0);
+            let mut file = [0; 64];
+            generator.slot.private_file_bytes(&mut file);
+            assert_eq!(file, blank_file(), "the stale candidate is gone");
+        }
+    }
+
+    #[test]
+    fn input_and_seed_are_clear_after_every_successful_candidate() {
+        let mut generator = Generator::new(Mode::Segmented { length: 3 }).unwrap();
+        let source = Source::new(0x5a);
+        for _ in 0..7 {
+            assert!(generator.next(&source).is_ok());
+            assert_eq!(generator.input.as_bytes(), &[0; 64]);
+            assert_eq!(generator.seed, [0; 32]);
+        }
+    }
+
+    #[test]
+    fn wipe_leaves_no_secret_in_any_buffer_or_the_slot() {
+        // `Drop` calls exactly this, so this is the test hook for the drop.
+        let mut generator = Generator::new(Mode::Independent).unwrap();
+        let source = Source::new(0x77);
+        assert!(generator.next(&source).is_ok());
+        let mut file = [0; 64];
+        generator.slot.private_file_bytes(&mut file);
+        assert_ne!(file, blank_file(), "the candidate was in the slot");
+        generator.wipe();
+        generator.slot.private_file_bytes(&mut file);
+        assert_eq!(file, blank_file());
+        assert_eq!(generator.input.as_bytes(), &[0; 64]);
+        assert_eq!(generator.seed, [0; 32]);
+        assert_eq!(generator.left, 0);
+    }
+
+    #[test]
+    fn take_winner_wipes_the_slot_and_starts_a_new_segment() {
+        let mut generator = Generator::new(Mode::Segmented { length: 4 }).unwrap();
+        let source = Source::new(0x21);
+        let expected = generator.next(&source).map(Identity::public).unwrap();
+        let winner = generator.take_winner();
+        assert_eq!(winner.public(), expected);
+        let mut file = [0; 64];
+        generator.slot.private_file_bytes(&mut file);
+        assert_eq!(file, blank_file());
+        assert_eq!(generator.left, 0);
+    }
+}

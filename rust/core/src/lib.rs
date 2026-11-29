@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod entropy;
+pub mod generator;
 pub mod identity;
 pub mod matcher;
 pub mod selftest;
