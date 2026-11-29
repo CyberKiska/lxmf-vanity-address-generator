@@ -41,7 +41,23 @@ mod goparse;
 mod goquote;
 mod inspect;
 mod jsonw;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the search engine is wired into the run path by P3-05"
+    )
+)]
+mod os_entropy;
 mod public_result;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the search engine is wired into the run path by P3-05"
+    )
+)]
+mod search;
 #[cfg_attr(
     not(test),
     expect(
