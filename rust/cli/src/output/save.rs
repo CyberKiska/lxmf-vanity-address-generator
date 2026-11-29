@@ -7,6 +7,13 @@
 
 use std::path::PathBuf;
 
+use lxmf_vanity_core::identity::Identity;
+
+use super::OutputTarget;
+use super::persist::WriteFileError;
+use crate::sidecar::{SidecarBuf, sidecar_bytes};
+use crate::target_path::path_bytes;
+
 /// Port of `saveResult`. Paths and texts only: no secret bytes. Texts are bytes because they may
 /// carry a path that is not UTF-8. A file is not called saved until a protected read-back and a
 /// file sync have succeeded.
@@ -27,6 +34,27 @@ impl SaveResult {
     /// Port of `saved`.
     pub(crate) fn saved(&self) -> bool {
         !self.verified.is_empty()
+    }
+}
+
+impl OutputTarget {
+    /// Port of `writeIdentityInfo`: the sidecar is `<name>.txt`, written after the identity.
+    fn write_identity_info(
+        &mut self,
+        identity: &Identity,
+        private_exports: bool,
+    ) -> Result<(), WriteFileError> {
+        // The buffer wipes itself, including its unused capacity, when it is dropped.
+        let mut info = SidecarBuf::new();
+        sidecar_bytes(
+            &mut info,
+            &identity.public(),
+            &path_bytes(&self.name),
+            private_exports.then_some(identity),
+        );
+        let mut sidecar = self.name.clone();
+        sidecar.push(".txt");
+        self.write_file(&sidecar, info.as_bytes(), false)
     }
 }
 
@@ -76,6 +104,10 @@ mod tests {
     use super::*;
     use crate::output::fault::TempDir;
 
+    fn read(dir: &TempDir, name: &str) -> Vec<u8> {
+        std::fs::read(dir.path().join(name)).unwrap()
+    }
+
     #[test]
     fn a_real_golden_identity_passes_the_real_consistency_check() {
         assert!(golden_identity().verify_consistency().is_ok());
@@ -110,5 +142,18 @@ mod tests {
         assert!(!result.saved());
         result.verified.push(PathBuf::from("b"));
         assert!(result.saved());
+    }
+
+    #[test]
+    fn the_sidecar_is_written_under_the_identity_name_and_never_overwritten() {
+        let dir = TempDir::new("sidecar-write");
+        let mut out = target(&dir);
+        out.write_identity_info(&golden_identity(), false).unwrap();
+        assert_eq!(dir.entries(), ["saved.txt"]);
+        assert!(read(&dir, "saved.txt").starts_with(b"LXMF Vanity Address Identity"));
+        out.write_identity_info(&golden_identity(), true)
+            .unwrap_err();
+        assert!(!String::from_utf8_lossy(&read(&dir, "saved.txt")).contains("WARNING"));
+        assert_eq!(dir.entries(), ["saved.txt"]);
     }
 }

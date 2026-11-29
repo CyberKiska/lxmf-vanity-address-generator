@@ -321,10 +321,48 @@ impl OutputTarget {
         self.collect_retained(&data[..], None, &mut result);
         result
     }
+
+    /// Port of `writeFile`: metadata is written after the identity, through the same `persist`
+    /// with a state of its own. Incomplete metadata is removed only while it is still this
+    /// process's entry. With `preserve`, a verified copy under another name is reported as a
+    /// [`RecoverableWriteError`] instead of being removed.
+    pub(crate) fn write_file(
+        &mut self,
+        name: &OsStr,
+        data: &[u8],
+        preserve: bool,
+    ) -> Result<(), WriteFileError> {
+        let mut state: Vec<OwnedFile> = Vec::new();
+        let saved = self.persist(name, data, &mut state);
+        let mut error = match saved {
+            Ok(saved) if saved == name => return Ok(()),
+            Ok(saved) if preserve => {
+                return Err(WriteFileError::Recoverable(RecoverableWriteError {
+                    target: name.to_owned(),
+                    recovery_path: self.full_path(&saved),
+                    cause: None,
+                }));
+            }
+            Ok(_) => None,
+            Err(error) => Some(error),
+        };
+        for f in &state {
+            OutputError::add(&mut error, self.remove_owned(f).err());
+        }
+        Err(WriteFileError::Plain(error.unwrap_or_else(|| {
+            OutputError::msg(cat(&[
+                b"could not publish ",
+                &self.full_path(name),
+                b"; refusing to overwrite",
+            ]))
+        })))
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+
     use super::super::fault::{FaultRule, TempDir, faulty, test_output};
     use super::super::save::fixtures::*;
     use super::*;
@@ -350,6 +388,104 @@ mod tests {
         record
     }
 
+    // Go: TestWriteFileSafelyRefusesExistingTarget
+    #[test]
+    fn write_file_refuses_an_existing_target_and_leaves_it_and_the_directory_alone() {
+        let dir = TempDir::new("wf-refuse");
+        let mut out = test_output(&dir.path().join("target"));
+        out.write_file(OsStr::new("target"), b"first", false)
+            .unwrap();
+        let error = out
+            .write_file(OsStr::new("target"), b"second", false)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "could not publish {}; refusing to overwrite",
+                dir.path().join("target").display()
+            )
+        );
+        assert!(matches!(error, WriteFileError::Plain(_)));
+        assert_eq!(std::fs::read(dir.path().join("target")).unwrap(), b"first");
+        // The temporary of the refused write was removed: it is not the only copy of anything.
+        assert_eq!(dir.entries(), ["target"]);
+        assert!(
+            deviations(&out).contains("publication of "),
+            "{}",
+            deviations(&out)
+        );
+    }
+
+    // Go: TestWriteFileSafelyFallsBackWhenHardLinksAreUnavailable
+    #[test]
+    fn write_file_falls_back_to_exclusive_create_and_still_refuses_to_overwrite() {
+        let dir = TempDir::new("wf-fallback");
+        let (mut out, faults) = faulty(&dir.path().join("target"));
+        faults.link_with(|_, _| Err(OutputError::from_io(&io::ErrorKind::Unsupported.into())));
+        out.write_file(OsStr::new("target"), b"identity", false)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("target")).unwrap(),
+            b"identity"
+        );
+        assert_eq!(dir.entries(), ["target"]);
+        out.write_file(OsStr::new("target"), b"replacement", false)
+            .unwrap_err();
+        assert_eq!(
+            std::fs::read(dir.path().join("target")).unwrap(),
+            b"identity"
+        );
+        assert_eq!(dir.entries(), ["target"]);
+    }
+
+    // Go: TestRecoverableIdentityWriteRetainsCompleteTempOnPublicationRace
+    #[test]
+    fn a_publication_race_with_preserve_reports_the_verified_recovery_file() {
+        let dir = TempDir::new("wf-race");
+        let (mut out, faults) = faulty(&dir.path().join("identity"));
+        let base = dir.path().to_path_buf();
+        faults.link_with(move |_, to| {
+            std::fs::write(base.join(to), b"racer").unwrap();
+            Err(injected("publication race"))
+        });
+        let secret = b"complete private identity material";
+        let error = out
+            .write_file(OsStr::new("identity"), secret, true)
+            .unwrap_err();
+        let WriteFileError::Recoverable(recoverable) = &error else {
+            panic!("expected a recoverable write error, got {error}");
+        };
+        let recovery = String::from_utf8(recoverable.recovery_path.clone()).unwrap();
+        assert_eq!(std::fs::read(&recovery).unwrap(), secret);
+        assert_eq!(
+            error.to_string(),
+            format!("could not publish identity; verified recovery file {recovery}: <nil>")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&recovery).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // A foreign entry under the name is not accepted as ours: the link error is reported
+        // as a failed publication, not as one that took effect.
+        let notes = deviations(&out);
+        assert!(notes.contains("publication of "), "{notes}");
+        assert!(
+            !notes.contains("reported an error after publication"),
+            "{notes}"
+        );
+        // The racer's file is untouched, and only the two files exist.
+        assert_eq!(
+            std::fs::read(dir.path().join("identity")).unwrap(),
+            b"racer"
+        );
+        assert_eq!(dir.entries().len(), 2, "{:?}", dir.entries());
+        // The cause of a recoverable error stays visible to `errors.Is`.
+        let plain = error.into_output_error();
+        assert!(plain.to_string().starts_with("could not publish identity;"));
+    }
+
     #[test]
     fn a_recoverable_error_prints_its_cause_when_there_is_one() {
         let error = RecoverableWriteError {
@@ -370,6 +506,77 @@ mod tests {
         let plain = WriteFileError::Plain(OutputError::msg("refused"));
         assert_eq!(plain.to_string(), "refused");
         assert_eq!(plain.into_output_error().to_string(), "refused");
+    }
+
+    #[test]
+    fn write_file_without_preserve_removes_the_recovery_copy_and_says_so_once() {
+        // The metadata path: a copy under another name is deleted, not reported.
+        let dir = TempDir::new("wf-nopreserve");
+        let mut out = test_output(&dir.path().join("target"));
+        std::fs::write(dir.path().join("target"), b"theirs").unwrap();
+        let error = out
+            .write_file(OsStr::new("target"), b"mine", false)
+            .unwrap_err();
+        assert!(
+            error.to_string().ends_with("; refusing to overwrite"),
+            "{error}"
+        );
+        assert_eq!(dir.entries(), ["target"]);
+    }
+
+    #[test]
+    fn a_failing_cleanup_after_a_refused_write_is_the_whole_error_and_keeps_the_file() {
+        // Go: `err = errors.Join(err, cleanupErr)` with a nil `err` is just the cleanup error.
+        let dir = TempDir::new("wf-cleanup");
+        let (mut out, faults) = faulty(&dir.path().join("target"));
+        std::fs::write(dir.path().join("target"), b"theirs").unwrap();
+        faults.rule(FaultRule::new("remove", 0, injected("EPERM")));
+        let error = out
+            .write_file(OsStr::new("target"), b"mine", false)
+            .unwrap_err();
+        assert!(error.to_string().starts_with("remove "), "{error}");
+        assert!(error.to_string().ends_with(": injected EPERM"), "{error}");
+        assert_eq!(
+            dir.entries().len(),
+            2,
+            "the copy that could not be removed stays"
+        );
+    }
+
+    // Go: TestOutputDirectoryReplacementCannotRedirectIdentity
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_output_directory_cannot_redirect_the_file() {
+        for fallback in [false, true] {
+            let parent = TempDir::new("redirect");
+            let dir = parent.path().join("output");
+            std::fs::create_dir(&dir).unwrap();
+            let (mut out, faults) = faulty(&dir.join("identity"));
+            out.preflight().unwrap();
+            if fallback {
+                faults.link_with(|_, _| {
+                    Err(OutputError::from_io(&io::ErrorKind::Unsupported.into()))
+                });
+            }
+            let moved = parent.path().join("moved");
+            std::fs::rename(&dir, &moved).unwrap();
+            std::fs::create_dir(&dir).unwrap();
+            out.write_file(OsStr::new("identity"), b"private data", true)
+                .unwrap();
+            assert_eq!(
+                std::fs::read(moved.join("identity")).unwrap(),
+                b"private data"
+            );
+            assert!(
+                std::fs::read_dir(&dir).unwrap().next().is_none(),
+                "fallback={fallback}: the replacement directory was modified"
+            );
+            assert!(
+                out.check_location().is_err(),
+                "the replacement was not reported"
+            );
+            assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 1);
+        }
     }
 
     // ---- persist --------------------------------------------------------------------------
