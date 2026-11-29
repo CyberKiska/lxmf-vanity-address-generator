@@ -47,7 +47,7 @@ pub(crate) fn file_meta(file: &File) -> io::Result<FileMeta> {
 }
 
 #[derive(Debug)]
-pub(crate) struct Dir(OwnedFd);
+pub(crate) struct Dir(pub(super) OwnedFd);
 
 impl Dir {
     pub(crate) fn open(path: &Path) -> io::Result<Dir> {
