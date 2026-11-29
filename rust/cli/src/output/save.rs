@@ -30,6 +30,28 @@ impl SaveResult {
     }
 }
 
+/// What the tests of this module and of `persist` share.
+#[cfg(test)]
+pub(super) mod fixtures {
+    use std::time::{Duration, Instant};
+
+    /// The public golden vector: `x25519_private || ed25519_seed`.
+    pub(crate) fn golden_bytes() -> [u8; 64] {
+        let mut b = [0u8; 64];
+        for i in 0..32u8 {
+            b[usize::from(i)] = i;
+            b[usize::from(32 + i)] = 0x20 + i;
+        }
+        b[31] = 0x5f;
+        b
+    }
+
+    pub(crate) fn expired() -> Option<Instant> {
+        let now = Instant::now();
+        Some(now.checked_sub(Duration::from_secs(1)).unwrap_or(now))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
