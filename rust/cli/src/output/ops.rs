@@ -13,7 +13,9 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-use lxmf_vanity_platform::{AnchoredDir, FileId, FileMeta, file_meta, set_private_mode, sync_file};
+use lxmf_vanity_platform::{
+    AnchoredDir, DirSyncError, FileId, FileMeta, file_meta, set_private_mode, sync_file,
+};
 
 use super::OutputError;
 use crate::target_path::{PathOs, clean, path_bytes};
@@ -33,6 +35,16 @@ pub(crate) trait FileOps {
     /// Closes the file. The real implementation cannot observe a failing `close(2)`: the standard
     /// library offers no safe way to close a descriptor and see its result. Data is synced before.
     fn close(self: Box<Self>) -> Result<(), OutputError>;
+}
+
+/// Why a directory flush failed. Go's `syncDirectory` reports a failing open of `.` and a failing
+/// sync differently.
+#[derive(Clone, Debug)]
+pub(crate) enum DirSyncFailure {
+    /// `OpenFile(".")` failed.
+    Open(OutputError),
+    /// The sync failed. The kind is `Unsupported` for `EINVAL` and `ENOTSUP`, and on Windows.
+    Sync(OutputError),
 }
 
 /// The output directory, opened once. Port of `dirOps`.
@@ -55,8 +67,10 @@ pub(crate) trait DirOps {
     /// `Name()`: the cleaned absolute path the directory was opened with. For messages and for
     /// the location check only.
     fn name(&self) -> &Path;
-    /// Flushes the directory. The error kind is `Unsupported` where that is not possible.
-    fn sync_dir(&self) -> Result<(), OutputError>;
+    /// Flushes the directory: opens `.` and syncs it. A close failure of that handle is not
+    /// observable (as for files), so Go's test that an unsupported sync keeps a close failure
+    /// (`TestUnsupportedDirectorySyncRetainsCloseFailure`) has no counterpart.
+    fn sync_dir(&self) -> Result<(), DirSyncFailure>;
     /// Identity of what the directory's path resolves to now (the check of `checkLocation`).
     fn current_path_identity(&self) -> Result<FileId, OutputError>;
 }
@@ -151,8 +165,16 @@ impl DirOps for RealDir {
         self.dir.path()
     }
 
-    fn sync_dir(&self) -> Result<(), OutputError> {
-        self.dir.sync_dir().map_err(|e| OutputError::from_io(&e))
+    fn sync_dir(&self) -> Result<(), DirSyncFailure> {
+        self.dir.sync_dir().map_err(|e| match e {
+            DirSyncError::Open(e) => DirSyncFailure::Open(OutputError::path("openat", b".", &e)),
+            // Go names the descriptor of the root's `.`: `<dir>/.`
+            DirSyncError::Sync(e) => DirSyncFailure::Sync(OutputError::path(
+                "sync",
+                &self.display(OsStr::new(".")),
+                &e,
+            )),
+        })
     }
 
     fn current_path_identity(&self) -> Result<FileId, OutputError> {

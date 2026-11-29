@@ -14,7 +14,7 @@ use lxmf_vanity_core::matcher::Matcher;
 use zeroize::Zeroizing;
 
 use super::persist::{WriteFileError, cat};
-use super::{IDENTITY_PRIVATE_KEY_SIZE, OutputError, OutputTarget, append_unique};
+use super::{DirSyncFailure, IDENTITY_PRIVATE_KEY_SIZE, OutputError, OutputTarget, append_unique};
 use crate::sidecar::{SidecarBuf, sidecar_bytes};
 use crate::target_path::path_bytes;
 
@@ -55,10 +55,10 @@ enum DirSync {
 }
 
 impl OutputTarget {
-    /// Port of `syncDirectory`. Go distinguishes a failing open of `.` ("directory durability
-    /// unavailable") from a failing sync or close ("directory sync/close"); the seam reports one
-    /// error for the three steps, so every failure reads as the latter. A failing close of the
-    /// directory handle is not observable either, as for files.
+    /// Port of `syncDirectory`. A failing open of `.` is "directory durability unavailable"; a
+    /// failing sync is "directory sync/close", or the notice for `EINVAL` and `ENOTSUP`. A
+    /// failing close of the directory handle is not observable, as for files, so Go's
+    /// `TestUnsupportedDirectorySyncRetainsCloseFailure` has no counterpart here.
     fn sync_directory(&self) -> DirSync {
         if cfg!(windows) {
             // Go opens directories for reading only; FlushFileBuffers requires a writable handle.
@@ -66,9 +66,14 @@ impl OutputTarget {
         }
         match self.root.sync_dir() {
             Ok(()) => DirSync::Done,
+            Err(DirSyncFailure::Open(e)) => {
+                DirSync::Failed(e.wrap("directory durability unavailable"))
+            }
             // Only EINVAL and ENOTSUP: the platform layer maps exactly those to `Unsupported`.
-            Err(e) if e.kinds.contains(&io::ErrorKind::Unsupported) => DirSync::Unsupported,
-            Err(e) => DirSync::Failed(e.wrap("directory sync/close")),
+            Err(DirSyncFailure::Sync(e)) if e.kinds.contains(&io::ErrorKind::Unsupported) => {
+                DirSync::Unsupported
+            }
+            Err(DirSyncFailure::Sync(e)) => DirSync::Failed(e.wrap("directory sync/close")),
         }
     }
 
@@ -858,6 +863,28 @@ mod tests {
                 "directory sync/close: injected EIO",
                 "{nth}"
             );
+        }
+    }
+
+    // Go: syncDirectory, a failing open of "."
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_cannot_be_opened_for_the_flush_is_a_deviation_with_its_own_text() {
+        // Opens: identity temporary 1, its two read-backs 2 and 3, then the flush of the identity
+        // (4); the sidecar repeats the sequence (5 to 8).
+        for nth in [4, 8] {
+            let dir = TempDir::new("dirsync-open");
+            let (mut out, faults) = faulty(&dir.path().join("saved"));
+            faults.rule(FaultRule::new("open", nth, injected("EMFILE")));
+            let result = out.save_identity(&golden_identity(), &golden_matcher(), false);
+            assert!(result.saved(), "{nth}: {result:?}");
+            assert!(result.notices.is_empty(), "{nth}: {:?}", result.notices);
+            assert_eq!(
+                joined(&result.deviations),
+                "directory durability unavailable: injected EMFILE",
+                "{nth}"
+            );
+            assert_eq!(dir.entries(), ["saved", "saved.txt"], "{nth}");
         }
     }
 

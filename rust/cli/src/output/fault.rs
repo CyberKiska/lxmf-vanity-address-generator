@@ -15,7 +15,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use lxmf_vanity_core::entropy::{EntropyError, EntropySource};
 use lxmf_vanity_platform::{FileId, FileMeta};
 
-use super::{DirOps, FileOps, OutputError, OutputTarget, RealDir, open_output_target};
+use super::{
+    DirOps, DirSyncFailure, FileOps, OutputError, OutputTarget, RealDir, open_output_target,
+};
 use crate::target_path;
 
 /// Port of `faultRule`. `nth` 0 matches every call of the operation.
@@ -216,12 +218,27 @@ impl DirOps for FaultDir {
         self.inner.name()
     }
 
-    fn sync_dir(&self) -> Result<(), OutputError> {
+    fn sync_dir(&self) -> Result<(), DirSyncFailure> {
         // Go opens "." and syncs it, so the "open" and "sync" rules apply to it too.
         if let Some(error) = self.faults.hit("open").and_then(|r| r.err) {
-            return Err(error);
+            return Err(DirSyncFailure::Open(error));
         }
-        self.faults.operation("sync", || self.inner.sync_dir())
+        // A sync rule replaces the whole call's result; a real failure keeps its step.
+        let mut real = None;
+        let injected = self
+            .faults
+            .operation("sync", || match self.inner.sync_dir() {
+                Ok(()) => Ok(()),
+                Err(failure) => {
+                    real = Some(failure);
+                    Ok(())
+                }
+            });
+        match (injected, real) {
+            (Err(error), _) => Err(DirSyncFailure::Sync(error)),
+            (Ok(()), Some(failure)) => Err(failure),
+            (Ok(()), None) => Ok(()),
+        }
     }
 
     fn current_path_identity(&self) -> Result<FileId, OutputError> {

@@ -36,7 +36,7 @@ mod policy;
 mod preflight;
 mod save;
 
-pub(crate) use ops::{DirOps, FileOps, RealDir, join_path};
+pub(crate) use ops::{DirOps, DirSyncFailure, FileOps, RealDir, join_path};
 pub(crate) use save::SaveResult;
 
 /// Go's `identityPrivateKeySize`.
@@ -973,10 +973,16 @@ mod tests {
     fn directory_sync_is_available_through_the_seam_or_unsupported() {
         let dir = TempDir::new("syncdir");
         let (out, faults) = faulty(&dir.path().join("saved"));
-        let result = out.root.sync_dir();
-        assert!(result.is_ok() || result.unwrap_err().link_unsupported());
+        match out.root.sync_dir() {
+            Ok(()) => {}
+            Err(DirSyncFailure::Sync(error)) => assert!(error.link_unsupported(), "{error}"),
+            Err(DirSyncFailure::Open(error)) => panic!("{error}"),
+        }
         faults.rule(FaultRule::new("sync", 2, injected("EIO")));
-        assert_eq!(text(&out.root.sync_dir().unwrap_err()), "injected EIO");
+        match out.root.sync_dir() {
+            Err(DirSyncFailure::Sync(error)) => assert_eq!(text(&error), "injected EIO"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
