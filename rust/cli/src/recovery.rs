@@ -13,12 +13,12 @@
 //! Adapted from the Rust rewrite by sozidatel (https://github.com/sozidatel),
 //! basis snapshot 2026-11-25.
 
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use lxmf_vanity_platform::ProcessSignal;
 
 use crate::console::Console;
+use crate::output::SaveResult;
 use crate::textfmt::go_duration_string;
 
 const FIRST_DELAY: Duration = Duration::from_secs(1);
@@ -49,25 +49,6 @@ pub(crate) trait Clock {
     /// Blocks until `until` (then `Timer`) or until an interrupt is available (then `Signal`,
     /// consumed). A signal that is already queued wins over a timer that has run out.
     fn wait(&self, until: Instant) -> Wake;
-}
-
-/// Go's `saveResult`, without the secrets it never held: paths and texts only. Texts are bytes
-/// because they may carry a path that is not UTF-8.
-#[derive(Debug, Default)]
-pub(crate) struct SaveResult {
-    pub verified: Vec<PathBuf>,
-    pub unverified: Vec<PathBuf>,
-    pub deviations: Vec<Vec<u8>>,
-    pub location_changed: bool,
-    pub internal: bool,
-    /// Go's `cause`; `None` is a nil error.
-    pub cause: Option<Vec<u8>>,
-}
-
-impl SaveResult {
-    pub(crate) fn saved(&self) -> bool {
-        !self.verified.is_empty()
-    }
 }
 
 /// Go's `appendUnique`.
@@ -175,6 +156,7 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::io::Write;
+    use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
     /// Time that only moves when the loop waits, and interrupts scripted by time. A signal at
