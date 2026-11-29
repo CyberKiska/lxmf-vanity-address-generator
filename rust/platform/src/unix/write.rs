@@ -4,7 +4,7 @@
 //! `openat`, `linkat` and `unlinkat` relative to the directory handle.
 
 use super::Dir;
-use crate::FileId;
+use crate::{DirSyncError, FileId};
 use rustix::fs::{AtFlags, Mode, OFlags, fchmod, linkat, openat, unlinkat};
 use rustix::io::Errno;
 use std::ffi::OsStr;
@@ -69,7 +69,7 @@ impl Dir {
         Ok(unlinkat(&self.0, name, AtFlags::empty())?)
     }
 
-    pub(crate) fn sync_dir(&self) -> io::Result<()> {
+    pub(crate) fn sync_dir(&self) -> Result<(), DirSyncError> {
         // Port of syncDirectory: open "." read-only relative to the handle, then fsync it
         // (`File::sync_all` is F_FULLFSYNC on macOS, like Go's `File.Sync`).
         let fd = openat(
@@ -77,13 +77,14 @@ impl Dir {
             ".",
             OFlags::RDONLY | OFlags::CLOEXEC,
             Mode::empty(),
-        )?;
+        )
+        .map_err(|err| DirSyncError::Open(err.into()))?;
         File::from(fd).sync_all().map_err(|err| {
-            if sync_unsupported(&err) {
+            DirSyncError::Sync(if sync_unsupported(&err) {
                 io::Error::new(io::ErrorKind::Unsupported, err)
             } else {
                 err
-            }
+            })
         })
     }
 
@@ -104,7 +105,7 @@ pub(crate) fn sync_file(file: &File) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{AnchoredDir, FileKind, file_meta, set_private_mode, sync_file};
+    use crate::{AnchoredDir, DirSyncError, FileKind, file_meta, set_private_mode, sync_file};
     use std::ffi::OsStr;
     use std::io::{ErrorKind, Read, Write};
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -241,7 +242,8 @@ mod tests {
         let scratch = Scratch::new("syncdir");
         match scratch.dir().sync_dir() {
             Ok(()) => {}
-            Err(err) => assert_eq!(err.kind(), ErrorKind::Unsupported),
+            Err(DirSyncError::Sync(err)) => assert_eq!(err.kind(), ErrorKind::Unsupported),
+            Err(DirSyncError::Open(err)) => panic!("the directory could not be opened: {err}"),
         }
     }
 

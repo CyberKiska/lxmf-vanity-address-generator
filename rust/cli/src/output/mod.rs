@@ -1,7 +1,6 @@
 //! The output target: every file operation before and after the search stays anchored to the
-//! directory that was opened first. Port of `output.go` (this task covers everything up to and
-//! including `preflight`; the save path belongs to the next one), `dir.go`, and `targetsOverlap`
-//! from `config.go`.
+//! directory that was opened first. Port of `output.go`, `dir.go`, the sidecar writer of
+//! `sidecar.go`, and `targetsOverlap` from `config.go`.
 //!
 //! Design reference: the example rewrite's output module. The code follows Go: its message texts,
 //! its order of checks and its fallback rules (`EPERM` is not "no hard links").
@@ -10,6 +9,8 @@
 //! - `ops`: the directory and file operation traits and their real implementation;
 //! - `policy`: the protection policy of directories and files;
 //! - `preflight`: the checks that run before the search;
+//! - `persist`: publication without replacing, retained files, read-back of what was published;
+//! - `save`: the save gate, the identity, directory flushes, the sidecar and the result;
 //! - `fault` (tests): fault injection through the operation traits.
 
 use std::ffi::{OsStr, OsString};
@@ -30,10 +31,13 @@ use crate::target_path::{self, TargetError, io_error_text, path_bytes};
 #[cfg(test)]
 mod fault;
 mod ops;
+mod persist;
 mod policy;
 mod preflight;
+mod save;
 
-pub(crate) use ops::{DirOps, FileOps, RealDir, join_path};
+pub(crate) use ops::{DirOps, DirSyncFailure, FileOps, RealDir, join_path};
+pub(crate) use save::SaveResult;
 
 /// Go's `identityPrivateKeySize`.
 const IDENTITY_PRIVATE_KEY_SIZE: usize = 64;
@@ -969,10 +973,16 @@ mod tests {
     fn directory_sync_is_available_through_the_seam_or_unsupported() {
         let dir = TempDir::new("syncdir");
         let (out, faults) = faulty(&dir.path().join("saved"));
-        let result = out.root.sync_dir();
-        assert!(result.is_ok() || result.unwrap_err().link_unsupported());
+        match out.root.sync_dir() {
+            Ok(()) => {}
+            Err(DirSyncFailure::Sync(error)) => assert!(error.link_unsupported(), "{error}"),
+            Err(DirSyncFailure::Open(error)) => panic!("{error}"),
+        }
         faults.rule(FaultRule::new("sync", 2, injected("EIO")));
-        assert_eq!(text(&out.root.sync_dir().unwrap_err()), "injected EIO");
+        match out.root.sync_dir() {
+            Err(DirSyncFailure::Sync(error)) => assert_eq!(text(&error), "injected EIO"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

@@ -9,7 +9,7 @@ use super::nt::{
     Component, NameInfo, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,
     check, is_unsupported, open_at, set_info_name, set_info_struct, status_error,
 };
-use crate::{FileId, FileMeta};
+use crate::{DirSyncError, FileId, FileMeta};
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -230,10 +230,10 @@ impl Dir {
         remove_fallback(&handle)
     }
 
-    pub(crate) fn sync_dir(&self) -> io::Result<()> {
+    pub(crate) fn sync_dir(&self) -> Result<(), DirSyncError> {
         // Go opens directories read-only and FlushFileBuffers needs a writable
         // handle, so Go reports "directory sync unsupported" on Windows.
-        Err(io::ErrorKind::Unsupported.into())
+        Err(DirSyncError::Sync(io::ErrorKind::Unsupported.into()))
     }
 
     pub(crate) fn current_path_identity(&self, path: &Path) -> io::Result<FileId> {

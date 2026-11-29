@@ -43,6 +43,16 @@ pub enum FileKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileId(pub(crate) imp::RawFileId);
 
+/// Why [`AnchoredDir::sync_dir`] failed: opening the directory for the flush, or the flush
+/// itself. Go reports the two differently (`syncDirectory`).
+#[derive(Debug)]
+pub enum DirSyncError {
+    Open(io::Error),
+    /// The flush failed. The kind is `Unsupported` where the filesystem cannot flush a directory
+    /// (`EINVAL` or `ENOTSUP`) and on Windows.
+    Sync(io::Error),
+}
+
 /// Metadata read without following a final symlink (`lstat`) or from an open
 /// handle (`fstat`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,9 +151,10 @@ impl AnchoredDir {
         self.inner.remove(name)
     }
 
-    /// Flushes the directory itself to storage. `Unsupported` on Windows, as
-    /// in Go, and where the filesystem cannot flush a directory.
-    pub fn sync_dir(&self) -> io::Result<()> {
+    /// Flushes the directory itself to storage. The flush is `Unsupported` on Windows, as in
+    /// Go, and where the filesystem cannot flush a directory; a failure to open the directory
+    /// for it is a different error.
+    pub fn sync_dir(&self) -> Result<(), DirSyncError> {
         self.inner.sync_dir()
     }
 

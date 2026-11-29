@@ -13,7 +13,9 @@
 //! `LXMF_ALLOW_SKIP_SYMLINKS=1`; those tests then print `SKIPPED` and return,
 //! which is not evidence and never closes the task.
 
-use lxmf_vanity_platform::{AnchoredDir, FileKind, file_meta, set_private_mode, sync_file};
+use lxmf_vanity_platform::{
+    AnchoredDir, DirSyncError, FileKind, file_meta, set_private_mode, sync_file,
+};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -379,7 +381,10 @@ fn sync_file_succeeds_and_sync_dir_is_unsupported() {
     let dir = AnchoredDir::open(tmp.path()).unwrap();
     let f = dir.create_exclusive(name("a")).unwrap();
     sync_file(&f).unwrap();
-    assert_eq!(kind(dir.sync_dir()), io::ErrorKind::Unsupported);
+    match dir.sync_dir() {
+        Err(DirSyncError::Sync(err)) => assert_eq!(err.kind(), io::ErrorKind::Unsupported),
+        other => panic!("expected an unsupported flush, got {other:?}"),
+    }
 }
 
 #[test]
