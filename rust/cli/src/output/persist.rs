@@ -13,8 +13,11 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 
-use super::{OutputError, OutputTarget, OwnedFile};
+use zeroize::Zeroizing;
+
+use super::{IDENTITY_PRIVATE_KEY_SIZE, OutputError, OutputTarget, OwnedFile, SaveResult};
 use crate::target_path::path_bytes;
+use lxmf_vanity_core::identity::Identity;
 
 /// Concatenates byte strings: the texts carry paths, which need not be UTF-8.
 pub(super) fn cat(parts: &[&[u8]]) -> Vec<u8> {
@@ -263,6 +266,60 @@ impl OutputTarget {
         Err(OutputError::msg(
             "publication verification failed; retained files are unverified",
         ))
+    }
+
+    /// Port of `collectRetained`: classifies every retained file that still exists. A complete
+    /// file that verifies, in a directory that is still protected, is a verified recovery copy;
+    /// anything else that exists is unverified. `saved` is the name already reported.
+    pub(crate) fn collect_retained(
+        &mut self,
+        data: &[u8],
+        saved: Option<&OsStr>,
+        result: &mut SaveResult,
+    ) {
+        if self.retained.is_empty() {
+            return;
+        }
+        let protection = self.check_directory_protection().err();
+        let protected = protection.is_none();
+        self.note(protection);
+        // `verify_owned` never touches `retained`, so it can be walked by value.
+        let retained = std::mem::take(&mut self.retained);
+        for f in &retained {
+            if saved == Some(f.name.as_os_str()) {
+                continue;
+            }
+            match self.root.lstat(&f.name) {
+                Err(e) if e.is_not_exist() => continue,
+                Ok(entry) if f.info.is_some_and(|info| info.id != entry.id) => continue,
+                _ => {}
+            }
+            let path = self.root.name().join(&f.name);
+            if protected && f.complete && self.verify_owned(f, data, true).is_ok() {
+                if saved.is_none() {
+                    let text = cat(&[
+                        b"verified recovery file ",
+                        &self.full_path(&f.name),
+                        b" has no sidecar",
+                    ]);
+                    self.note(Some(OutputError::msg(text)));
+                }
+                super::append_unique(&mut result.verified, path);
+            } else {
+                super::append_unique(&mut result.unverified, path);
+            }
+        }
+        self.retained = retained;
+    }
+
+    /// Port of `retainedResult`: what is left behind when the winner is abandoned, or when the
+    /// save is over. Nothing is written.
+    pub(crate) fn retained_result(&mut self, identity: &Identity) -> SaveResult {
+        let mut data = Zeroizing::new([0u8; IDENTITY_PRIVATE_KEY_SIZE]);
+        identity.private_file_bytes(&mut data);
+        let mut result = SaveResult::default();
+        self.collect_retained(&data[..], None, &mut result);
+        result
     }
 }
 
