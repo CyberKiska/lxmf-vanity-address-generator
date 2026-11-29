@@ -150,6 +150,8 @@ fn start(args: &[OsString]) -> u8 {
             let mut signals = match started {
                 Ok(signals) => signals,
                 Err(error) => {
+                    // Go's `signal.Notify` cannot fail, so this text and exit status have no Go
+                    // equivalent (and no deviation row); it is only an operating-system refusal.
                     direct_stderr(
                         format!("Error: cannot install signal handlers: {error}\n").as_bytes(),
                     );
