@@ -4,6 +4,7 @@
 use lxmf_vanity_platform::{FileKind, FileMeta};
 
 use super::{OutputError, OutputTarget, append_unique};
+use crate::args::TargetOs;
 
 /// Go's `unixDirectoryPolicy`: `Ok(Some(notice))` is a warning, not a refusal.
 #[cfg(unix)]
@@ -78,6 +79,61 @@ pub(crate) fn file_protection(meta: &FileMeta) -> Result<(), OutputError> {
     Err(OutputError::msg(
         "private-file ACL verification is unavailable",
     ))
+}
+
+/// Port of `validatePlatformOutputSecurity` (config.go). Go reports this before it opens any
+/// output, so a refused run has created nothing. `acknowledged` is [`windows_acknowledged`].
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the save path (P3-05) calls it before opening the output"
+    )
+)]
+pub(crate) fn validate_platform_output_security(
+    target: TargetOs,
+    writes_output: bool,
+    acknowledged: bool,
+) -> Result<(), &'static str> {
+    if target != TargetOs::Windows {
+        if acknowledged {
+            return Err("--allow-inherited-windows-acl is only valid on Windows");
+        }
+        return Ok(());
+    }
+    if writes_output && !acknowledged {
+        return Err(
+            "refusing to write a private identity with an unverified inherited Windows ACL; secure the output directory, then explicitly pass --allow-inherited-windows-acl",
+        );
+    }
+    Ok(())
+}
+
+/// The argument Go passes to `validatePlatformOutputSecurity`:
+/// `GOOS == "windows" && (allowInheritedWinACL || allowWeakOutput)`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the save path (P3-05) calls it before opening the output"
+    )
+)]
+pub(crate) fn windows_acknowledged(target: TargetOs, inherited: bool, weak: bool) -> bool {
+    target == TargetOs::Windows && (inherited || weak)
+}
+
+/// Go's `output.allowWeak`: `allowWeakOutput || (GOOS == "windows" && allowInheritedWinACL)`.
+/// On Windows the inherited-ACL flag therefore also turns the two protection refusals into
+/// notices.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the save path (P3-05) sets `allow_weak` on each target"
+    )
+)]
+pub(crate) fn weak_output_allowed(target: TargetOs, inherited: bool, weak: bool) -> bool {
+    weak || (target == TargetOs::Windows && inherited)
 }
 
 impl OutputTarget {
@@ -309,6 +365,42 @@ mod tests {
             out.notices,
             [b"Weak output protection explicitly accepted: why".to_vec()]
         );
+    }
+
+    // Go: TestPlatformOutputSecurityFailsClosedOnWindows
+    #[test]
+    fn windows_refuses_a_write_without_acknowledgement_and_other_systems_refuse_the_flag() {
+        let refusal = "refusing to write a private identity with an unverified inherited Windows ACL; secure the output directory, then explicitly pass --allow-inherited-windows-acl";
+        let check = validate_platform_output_security;
+        assert_eq!(check(TargetOs::Windows, true, false), Err(refusal));
+        assert_eq!(check(TargetOs::Windows, true, true), Ok(()));
+        // A mode that writes nothing needs no acknowledgement.
+        assert_eq!(check(TargetOs::Windows, false, false), Ok(()));
+        assert_eq!(
+            check(TargetOs::Other, true, true),
+            Err("--allow-inherited-windows-acl is only valid on Windows")
+        );
+        assert_eq!(check(TargetOs::Other, true, false), Ok(()));
+    }
+
+    #[test]
+    fn either_windows_flag_acknowledges_but_only_the_inherited_one_allows_weak_protection() {
+        use TargetOs::{Other, Windows};
+        // (target, inherited flag, weak flag, acknowledged, allow_weak) as main.go computes them.
+        let table = [
+            (Windows, false, false, false, false),
+            (Windows, true, false, true, true),
+            (Windows, false, true, true, true),
+            (Windows, true, true, true, true),
+            (Other, false, false, false, false),
+            (Other, false, true, false, true),
+            // Rejected earlier by argument validation; shown for the formula only.
+            (Other, true, false, false, false),
+        ];
+        for (target, inherited, weak, acknowledged, allow_weak) in table {
+            assert_eq!(windows_acknowledged(target, inherited, weak), acknowledged);
+            assert_eq!(weak_output_allowed(target, inherited, weak), allow_weak);
+        }
     }
 
     #[cfg(not(unix))]
