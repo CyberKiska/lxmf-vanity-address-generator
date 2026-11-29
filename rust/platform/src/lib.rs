@@ -368,15 +368,7 @@ fn install(sink: SignalSink) -> io::Result<()> {
     unix::install_signals(sink)
 }
 
-/// Placeholder for P3-03, which replaces it with a `SetConsoleCtrlHandler`
-/// source in `windows/console.rs` (see `WINDOWS.md`). It compiles and
-/// delivers nothing, so on Windows a run cannot be cancelled by Ctrl-C until
-/// then.
 #[cfg(windows)]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "same signature as the real source P3-03 adds"
-)]
-fn install(_sink: SignalSink) -> io::Result<()> {
-    Ok(())
+fn install(sink: SignalSink) -> io::Result<()> {
+    windows::install_signals(sink)
 }

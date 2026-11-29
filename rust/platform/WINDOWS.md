@@ -103,6 +103,46 @@ Each primitive names a single component relative to a handle that the process ow
 - **Access-control lists** are not inspected. Windows keeps the inherited-ACL acknowledgement, as decided.
 - **`GetFileInformationByHandleEx(FileAttributeTagInfo)`** is called only for handles that already report `FILE_ATTRIBUTE_REPARSE_POINT`, because some filesystems reject that class.
 
+## Console control events (P3-03)
+
+`subscribe_signals()` registers one `SetConsoleCtrlHandler` routine (`src/windows/console.rs`) and feeds the shared `SignalStream`. The mapping is Go's (`ctrlHandler` in `runtime/os_windows.go`):
+
+| Event | Signal | Handler result |
+|---|---|---|
+| `CTRL_C_EVENT`, `CTRL_BREAK_EVENT` | `Interrupt` | returns `TRUE`: the process keeps running |
+| `CTRL_CLOSE_EVENT`, `CTRL_LOGOFF_EVENT`, `CTRL_SHUTDOWN_EVENT` | `Terminate` | queues the signal, then never returns |
+| any other value | none | returns `FALSE` (the next handler runs) |
+
+`Hangup` never occurs on Windows.
+
+- **Does Go block on close events?** Yes. After queuing SIGTERM its handler calls `block()`, because Windows ends the process as soon as a handler returns for these three events. This handler does the same (an hourly sleep loop), so the program has the time Windows allows to clean up and leave through `main`. The limit is Windows' own; Microsoft's documentation gives a few seconds for these events (about five for close), and the process is ended after it whatever the handler is doing. **Unverified:** the exact limit on the CI images; nothing in the code depends on it.
+- **Installed once, never removed.** Handlers stack, so the registration is permanent for the process. A second `subscribe_signals()` call returns `ErrorKind::AlreadyExists`; the first stream keeps working.
+- **Handler thread.** Windows runs the handler on a thread it creates. The handler reads a `OnceLock` (an atomic load) and calls `SignalSink::push`, a non-blocking `try_send` that drops the event when 16 are queued. It takes no lock of its own, allocates nothing, writes no output and cannot panic. After a terminating event it only sleeps. The full argument is in the module comment.
+- **Interrupts during the save phase.** Whatever Windows delivers is queued; the CLI's phase owner (P3-04) decides what a signal means in each phase, as on Unix.
+
+### Native console tests
+
+Part of `cargo test -p lxmf-vanity-platform --locked` (unit tests in `src/windows/console.rs`; they sit there, not in `tests/`, because the event calls are `unsafe` and only `src/windows/` may contain it):
+
+- `a_break_event_reaches_a_child_in_its_own_group`: the test binary starts itself as a child with `CREATE_NEW_PROCESS_GROUP`. The child subscribes. The parent sends `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, <child pid>)` twice. The child reports `Interrupt` twice and then, after a line on its stdin, shows that it is still running. A runner that starts the test without a console gets one from `AllocConsole` before the child is spawned. Where no console can be made, the test fails unless `LXMF_ALLOW_SKIP_CONSOLE=1`; a skip prints `SKIPPED (not a pass)` and is never evidence.
+- `the_handler_maps_events_like_go_and_blocks_only_after_terminating_events`: calls the handler routine directly for every event value, in the test process: both Interrupt events, the five-event table, unknown values, and that a close, logoff or shutdown call queues `Terminate` and does not return. It does not register the handler with Windows, so a Ctrl-C at a developer's console is not swallowed.
+
+**What cannot be automated.** `GenerateConsoleCtrlEvent` can only send `CTRL_C_EVENT` and `CTRL_BREAK_EVENT`. Close comes from closing the console window, logoff and shutdown from the session manager; a hosted runner can neither produce nor survive them. Those three are covered by the direct handler call above and by Go's behavior, and a manual check is: run `lxmf-vanity.exe` with a long `--timeout`, close the console window, and see that the process leaves with status 130 (`cancelled`) before Windows ends it (the output cannot be seen once the window is gone, so use `--json` redirected to a file).
+
+**Runner notes.** `GenerateConsoleCtrlEvent` needs a console shared with the target. If a CI step wraps the run so that no console exists, the test allocates one. A process-group id is the id of a process created with `CREATE_NEW_PROCESS_GROUP`; the event never reaches the test process itself, because it is not in that group.
+
+### Output policy
+
+`cli/src/output/policy.rs` holds Go's `validatePlatformOutputSecurity` (refusal text verbatim), the two derived values `main.go` computes from the flags, and the two "verification is unavailable" errors that become the two `Weak output protection explicitly accepted: …` notices. The refusal happens before any output is opened. The save path (P3-05) calls it; until then the end-to-end tests in `cli/tests/windows_save.rs` are `#[ignore]`d.
+
+Run them (and everything else) natively with:
+
+```text
+cd rust && cargo test --workspace --locked -- --include-ignored
+```
+
+`LXMF_GO_REFERENCE` (the Go v1.0.0 `windows-<arch>.exe`) enables the cross-inspection check; `LXMF_PYTHON` names the interpreter for `scripts/smoke_artifact.py` (default `python`).
+
 ## `unsafe` blocks (for the specialist review)
 
 `unsafe` exists only in `rust/platform/src/windows/` (`#![allow(unsafe_code)]` with a reason in `mod.rs`). Every block has a `// SAFETY:` comment. Lines are those of the commit that last changed these files.
@@ -123,6 +163,10 @@ Each primitive names a single component relative to a handle that the process ow
 | `dir.rs:262` | `ReOpenFile` | live source handle, no pointers; result compared with `INVALID_HANDLE_VALUE` |
 | `dir.rs:275` | `OwnedHandle::from_raw_handle` | new valid handle, owned once |
 | `dir.rs:288` | `SetFileInformationByHandle` | exact struct size, buffer only read |
+| `console.rs:58` | `SetConsoleCtrlHandler` | handler pointer is a `'static` function; no other pointer |
+| `console.rs:137` (test) | `GetConsoleProcessList` | one-entry buffer and count |
+| `console.rs:142` (test) | `AllocConsole` | no arguments |
+| `console.rs:148` (test) | `GenerateConsoleCtrlEvent` | integers only; group is the child's own |
 
 Handle ownership: every handle is an `OwnedHandle` (or a `File` built from one) immediately after creation, so it closes exactly once on every path, including error paths.
 
