@@ -2,8 +2,8 @@
 //!
 //! Port of `runWithDependencies` from the matcher to the result, for the modes that write no
 //! file: `--dry-run`, `--benchmark` and a search that ends at `--max-attempts` or `--timeout`.
-//! The save path, recovery and signal handling are added by later tasks; a search that would save
-//! still stops with an error.
+//! The save path is added by a later task; a search that would save still stops with an error.
+//! A signal during the search cancels it through `stop`, which the signal owner holds too.
 //!
 //! Basis: the dry-run and benchmark flow of the example rewrite's `main.rs`, with Go's stderr
 //! sequence, texts, statuses and exit codes.
@@ -24,6 +24,7 @@ use crate::os_entropy::OsEntropy;
 use crate::progress;
 use crate::public_result::PublicResult;
 use crate::search::{SearchOutcome, Searcher, StopSignal};
+use crate::signals::{Phase, SignalOwner};
 use crate::textfmt::{self, FoundText};
 use crate::{deliver, fail, quoted};
 
@@ -40,7 +41,13 @@ struct Finished {
 
 /// Runs the mode `config` selects and returns the exit status. The console is closed before the
 /// result is written, as in Go.
-pub(crate) fn run(console: &Console, public: &mut PublicResult, config: &RunConfig) -> u8 {
+pub(crate) fn run(
+    console: &Console,
+    public: &mut PublicResult,
+    config: &RunConfig,
+    stop: &StopSignal,
+    signals: &SignalOwner,
+) -> u8 {
     let writes_output = !config.dry_run && config.benchmark.is_none();
     if writes_output {
         // Saving arrives with the save path; fail like any other start-up error.
@@ -69,7 +76,6 @@ pub(crate) fn run(console: &Console, public: &mut PublicResult, config: &RunConf
         },
     };
     let searcher = Searcher::new(config.max_attempts, mode, matcher);
-    let stop = StopSignal::new();
     // The benchmark duration takes precedence over `--timeout`.
     let limit = config
         .benchmark
@@ -98,7 +104,7 @@ pub(crate) fn run(console: &Console, public: &mut PublicResult, config: &RunConf
         let start = Instant::now();
         // A limit too far ahead to represent never fires.
         let deadline = limit.and_then(|d| start.checked_add(d));
-        let outcome = searcher.run(config.workers, &stop, deadline, &OsEntropy);
+        let outcome = searcher.run(config.workers, stop, deadline, &OsEntropy);
         let elapsed = start.elapsed();
         // Progress only queues messages, so joining it never waits for a console write.
         drop(stop_progress);
@@ -108,6 +114,9 @@ pub(crate) fn run(console: &Console, public: &mut PublicResult, config: &RunConf
         (outcome, elapsed)
     });
 
+    // From here on a signal can no longer cancel the search, and none queued before can count
+    // towards a discard (Go: `signals.phase("save")`).
+    signals.phase(Phase::Save);
     let attempts = searcher.attempts();
     public.attempts = attempts;
     public.elapsed_seconds = elapsed.as_secs_f64();

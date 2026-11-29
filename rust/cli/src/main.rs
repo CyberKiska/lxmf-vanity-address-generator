@@ -12,12 +12,14 @@
 //! 5. the FIPS policy and the known-answer self-test (a failure is a normal `failed` result);
 //! 6. inspection, or the search run (`run.rs`).
 //!
-//! Signal handling belongs to the search path and is not installed here.
+//! Signals are subscribed for a run only (`signals.rs`): they cancel the search, and during save
+//! recovery (`recovery.rs`) two fresh interrupts abandon the winner.
 #![forbid(unsafe_code)]
 
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use lxmf_vanity_core::selftest::self_test;
 
@@ -25,6 +27,8 @@ use crate::args::{CliError, Config, Parsed, TargetOs};
 use crate::console::{CLOSE_TIMEOUT, Console};
 use crate::godebug::FipsSetting;
 use crate::public_result::{PublicResult, write_result};
+use crate::search::StopSignal;
+use crate::signals::SignalOwner;
 use crate::target_path::{go_error_text, path_bytes};
 
 mod args;
@@ -53,12 +57,17 @@ mod os_entropy;
 mod output;
 mod progress;
 mod public_result;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the save path (P3-05) runs the recovery loop")
+)]
+mod recovery;
 mod run;
 #[cfg_attr(
     not(test),
     expect(
         dead_code,
-        reason = "signals (P3-04) and the save path (P3-05) use the rest of the engine"
+        reason = "the save path (P3-05) uses the rest of the engine"
     )
 )]
 mod search;
@@ -70,6 +79,7 @@ mod search;
     )
 )]
 mod sidecar;
+mod signals;
 mod target_path;
 mod textfmt;
 mod version;
@@ -132,12 +142,31 @@ fn start(args: &[OsString]) -> u8 {
         }
         Config::Run(config) => {
             harden();
-            with_console(
+            // Go subscribes before the console and the self-test, so a signal from here on
+            // cancels the search that follows.
+            let stop = Arc::new(StopSignal::new());
+            let started = lxmf_vanity_platform::subscribe_signals()
+                .and_then(|stream| SignalOwner::start(stream, Arc::clone(&stop)));
+            let mut signals = match started {
+                Ok(signals) => signals,
+                Err(error) => {
+                    // Go's `signal.Notify` cannot fail, so this text and exit status have no Go
+                    // equivalent (and no deviation row); it is only an operating-system refusal.
+                    direct_stderr(
+                        format!("Error: cannot install signal handlers: {error}\n").as_bytes(),
+                    );
+                    return 1;
+                }
+            };
+            let code = with_console(
                 &fips,
                 config.json,
                 config.generator.as_bytes(),
-                |console, public| run::run(console, public, &config),
-            )
+                |console, public| run::run(console, public, &config, &stop, &signals),
+            );
+            // After the console, as in Go (`defer signals.close()` is registered first).
+            signals.close();
+            code
         }
     }
 }
