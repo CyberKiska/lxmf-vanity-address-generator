@@ -4,6 +4,7 @@
 //! and performs no input or output.
 #![forbid(unsafe_code)]
 
+pub mod entropy;
 pub mod identity;
 pub mod matcher;
 pub mod selftest;
