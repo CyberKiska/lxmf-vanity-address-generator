@@ -53,6 +53,11 @@ mod os_entropy;
 mod output;
 mod progress;
 mod public_result;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the save path (P3-05) runs the recovery loop")
+)]
+mod recovery;
 mod run;
 #[cfg_attr(
     not(test),
