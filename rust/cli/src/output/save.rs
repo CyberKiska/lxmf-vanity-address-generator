@@ -189,14 +189,16 @@ impl OutputTarget {
 /// What the tests of this module and of `persist` share.
 #[cfg(test)]
 pub(super) mod fixtures {
+    use std::path::Path;
     use std::time::{Duration, Instant};
 
     use lxmf_vanity_core::identity::{CandidateInput, Identity};
     use lxmf_vanity_core::matcher::Matcher;
 
-    use super::super::OutputTarget;
     use super::super::fault::{TempDir, test_output};
+    use super::super::{OutputTarget, RealDir};
     use super::SaveResult;
+    use crate::target_path;
 
     /// The public golden vector: `x25519_private || ed25519_seed`.
     pub(crate) fn golden_bytes() -> [u8; 64] {
@@ -227,6 +229,12 @@ pub(super) mod fixtures {
     /// A target for `saved` in a fresh directory.
     pub(crate) fn target(dir: &TempDir) -> OutputTarget {
         test_output(&dir.path().join("saved"))
+    }
+
+    /// Takes the fault wrapper off a target: the directory is reopened as it is.
+    pub(crate) fn without_faults(out: &mut OutputTarget, path: &Path) {
+        let real = target_path::open_output_target(path.as_os_str()).unwrap();
+        out.root = Box::new(RealDir::new(real.dir));
     }
 
     pub(crate) fn expired() -> Option<Instant> {
@@ -277,10 +285,19 @@ pub(super) mod fixtures {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
+    use std::io;
 
     use super::fixtures::*;
     use super::*;
-    use crate::output::fault::{TempDir, test_output};
+    use crate::output::fault::{FaultRule, TempDir, faulty, test_output};
+
+    fn injected(what: &str) -> OutputError {
+        OutputError::msg(format!("injected {what}"))
+    }
+
+    fn unsupported() -> OutputError {
+        OutputError::from_io(&io::ErrorKind::Unsupported.into())
+    }
 
     fn joined(texts: &[Vec<u8>]) -> String {
         String::from_utf8_lossy(&texts.join(&b'\n')).into_owned()
@@ -305,6 +322,28 @@ mod tests {
             Some(&b"save gate: winner does not match requested pattern"[..])
         );
         assert!(dir.entries().is_empty(), "the gate wrote files");
+    }
+
+    // Go: TestSaveIdentityRejectsInconsistentDerivedFields. The core crate cannot build an
+    // inconsistent identity, so the check is substituted; the real check has its own tests.
+    #[test]
+    fn an_inconsistent_identity_is_refused_before_any_write() {
+        let dir = TempDir::new("gate-consistency");
+        let (mut out, faults) = faulty(&dir.path().join("saved"));
+        let result = out.save_checked(&golden_identity(), &golden_matcher(), false, &|_| {
+            Err(ConsistencyError)
+        });
+        assert!(result.internal && !result.saved());
+        assert_eq!(
+            result.cause.as_deref(),
+            Some(
+                &b"identity fields are inconsistent with the private key material; refusing to save"
+                    [..]
+            )
+        );
+        assert!(dir.entries().is_empty());
+        assert_eq!(faults.calls("open"), 0);
+        assert!(out.deviations.is_empty() && out.retained.is_empty());
     }
 
     #[test]
@@ -387,7 +426,233 @@ mod tests {
         assert!(sidecar.contains("Private identity file: \"public-name\""));
     }
 
+    // ---- failures that keep the copy -----------------------------------------------------
+
+    // Go: TestSaveRetainsFullWriteAfterSyncOrCloseFailure
+    #[test]
+    fn a_sync_or_close_failure_after_a_full_write_keeps_the_complete_copy() {
+        for op in ["sync", "close"] {
+            let dir = TempDir::new("retain");
+            let path = dir.path().join("saved");
+            let (mut out, faults) = faulty(&path);
+            faults.rule(FaultRule::new(op, 0, injected(op)));
+            let identity = golden_identity();
+            let result = out.save_identity(&identity, &golden_matcher(), false);
+            assert!(!result.saved(), "{op}: {result:?}");
+            assert_eq!(result.unverified.len(), 1, "{op}: complete file lost");
+            assert_eq!(
+                std::fs::read(&result.unverified[0]).unwrap(),
+                golden_bytes()
+            );
+            assert_eq!(dir.entries().len(), 1, "{op}: {:?}", dir.entries());
+            assert!(result.cause.is_some());
+            assert_no_strays(&dir, &result);
+            assert_no_secret(&result);
+            without_faults(&mut out, &path);
+            let result = out.save_identity(&identity, &golden_matcher(), false);
+            assert!(result.saved(), "{op}: retry failed: {result:?}");
+            assert_eq!(read(&dir, "saved"), golden_bytes());
+            assert_eq!(dir.entries(), ["saved", "saved.txt"], "{op}");
+        }
+    }
+
+    // Go: TestRecoveryReusesCapacityAfterRetainedFilesDisappear
+    #[test]
+    fn retained_capacity_is_reused_after_the_retained_files_disappear() {
+        let dir = TempDir::new("capacity");
+        let path = dir.path().join("saved");
+        let (mut out, faults) = faulty(&path);
+        faults.rule(FaultRule::new("sync", 0, injected("EIO")));
+        let identity = golden_identity();
+        let mut last = SaveResult::default();
+        for _ in 0..2 {
+            last = out.save_identity(&identity, &golden_matcher(), false);
+        }
+        assert_eq!(
+            out.retained.len(),
+            2,
+            "two retained copies after sync errors"
+        );
+        assert_eq!(last.unverified.len(), 2);
+        // Deviations are unique, in order of appearance, across both rounds.
+        let mut seen = std::collections::HashSet::new();
+        assert!(last.deviations.iter().all(|d| seen.insert(d.clone())));
+        for f in std::mem::take(&mut out.retained) {
+            out.root.remove(&f.name).unwrap();
+            out.retained.push(f);
+        }
+        without_faults(&mut out, &path);
+        let result = out.save_identity(&identity, &golden_matcher(), false);
+        assert!(
+            result.saved(),
+            "missing entries blocked recovery: {:?}",
+            result.cause
+        );
+        assert_eq!(dir.entries(), ["saved", "saved.txt"]);
+    }
+
+    // Go: TestSaveFaultStatesAreBoundedAndTruthful
+    #[test]
+    fn every_fault_state_is_bounded_and_every_verified_copy_is_the_identity() {
+        let rules = [
+            ("open", FaultRule::new("open", 1, injected("ENOSPC"))),
+            ("chmod", FaultRule::new("chmod", 1, injected("EPERM"))),
+            ("short-write", FaultRule::silent("write", 1).short(16)),
+            (
+                "write-after",
+                FaultRule::new("write", 1, injected("ENOSPC")).after(),
+            ),
+            ("read", FaultRule::new("read", 1, injected("EIO"))),
+            ("sync", FaultRule::new("sync", 0, injected("EIO"))),
+            ("remove", FaultRule::new("remove", 1, injected("EPERM"))),
+        ];
+        for (label, rule) in rules {
+            let dir = TempDir::new("bounded");
+            let (mut out, faults) = faulty(&dir.path().join("saved"));
+            faults.rule(rule);
+            let identity = golden_identity();
+            for round in 0..4 {
+                let result = out.save_identity(&identity, &golden_matcher(), false);
+                let entries = dir.entries();
+                assert!(
+                    entries.len() <= 3,
+                    "{label}: unbounded retained files {entries:?}"
+                );
+                assert_no_strays(&dir, &result);
+                assert_no_secret(&result);
+                for path in &result.verified {
+                    assert_eq!(std::fs::read(path).unwrap(), golden_bytes(), "{label}");
+                }
+                // A copy that was completely written is never deleted: after a write that
+                // reached the disk, some file holds the identity until a save succeeds.
+                if matches!(label, "write-after" | "sync" | "read" | "remove") && round == 0 {
+                    assert!(
+                        entries.iter().any(|e| read(&dir, e) == golden_bytes()),
+                        "{label}: the complete copy is gone: {entries:?}"
+                    );
+                }
+                if result.saved() {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_write_is_removed_and_the_retry_saves() {
+        let dir = TempDir::new("short-save");
+        let (mut out, faults) = faulty(&dir.path().join("saved"));
+        faults.rule(FaultRule::silent("write", 1).short(16));
+        let identity = golden_identity();
+        let result = out.save_identity(&identity, &golden_matcher(), false);
+        assert!(!result.saved());
+        assert!(dir.entries().is_empty(), "an incomplete file is not kept");
+        assert!(out.retained.is_empty());
+        assert!(joined(&result.deviations).contains("short write"));
+        let result = out.save_identity(&identity, &golden_matcher(), false);
+        assert!(result.saved(), "{:?}", result.cause);
+        assert_eq!(dir.entries(), ["saved", "saved.txt"]);
+    }
+
     // ---- publication ---------------------------------------------------------------------
+
+    // Go: TestSaveVerifiesLinkThatReportedFailureAfterPublication
+    #[test]
+    fn a_link_that_reported_failure_after_publication_is_verified_and_accepted() {
+        let dir = TempDir::new("link-after");
+        let (mut out, faults) = faulty(&dir.path().join("saved"));
+        faults.rule(FaultRule::new("link", 1, injected("EIO")).after());
+        let result = out.save_identity(&golden_identity(), &golden_matcher(), false);
+        assert_eq!(result.verified, [dir.path().join("saved")]);
+        let deviations = joined(&result.deviations);
+        assert!(
+            deviations.contains("reported an error after publication: injected EIO"),
+            "{deviations}"
+        );
+        assert_eq!(dir.entries(), ["saved", "saved.txt"]);
+        assert_eq!(read(&dir, "saved"), golden_bytes());
+    }
+
+    // Go: TestSaveReadbackDetectsReplacementAndHardLinkCorruption
+    #[test]
+    fn read_back_detects_a_replaced_entry_and_a_corrupted_shared_inode() {
+        for in_place in [false, true] {
+            let dir = TempDir::new("corrupt");
+            let (mut out, faults) = faulty(&dir.path().join("saved"));
+            let base = dir.path().to_path_buf();
+            faults.link_with(move |from, to| {
+                std::fs::hard_link(base.join(from), base.join(to)).unwrap();
+                if !in_place {
+                    std::fs::remove_file(base.join(to)).unwrap();
+                }
+                // In place, this truncates the shared inode; otherwise it is a new file.
+                std::fs::write(base.join(to), [0u8; 64]).unwrap();
+                Ok(())
+            });
+            let result = out.save_identity(&golden_identity(), &golden_matcher(), false);
+            assert_eq!(result.verified.len(), 1, "{in_place}: {result:?}");
+            assert!(
+                joined(&result.deviations).contains("verification"),
+                "{in_place}"
+            );
+            assert_eq!(
+                std::fs::read(&result.verified[0]).unwrap(),
+                golden_bytes(),
+                "{in_place}"
+            );
+            assert_ne!(result.verified[0], dir.path().join("saved"), "{in_place}");
+            if in_place {
+                // The first temporary shares the corrupted inode: reported, not trusted.
+                assert_eq!(result.unverified.len(), 1);
+                assert_eq!(std::fs::read(&result.unverified[0]).unwrap(), [0u8; 64]);
+            }
+            assert_no_secret(&result);
+        }
+    }
+
+    #[test]
+    fn a_corrupted_shared_inode_with_no_room_to_rebuild_is_an_error_not_a_claim() {
+        let dir = TempDir::new("corrupt-full");
+        let (mut out, faults) = faulty(&dir.path().join("saved"));
+        let base = dir.path().to_path_buf();
+        faults.link_with(move |from, to| {
+            std::fs::hard_link(base.join(from), base.join(to)).unwrap();
+            std::fs::write(base.join(to), [0u8; 64]).unwrap();
+            Ok(())
+        });
+        // A retained copy that no longer verifies uses the second slot.
+        let (file, temp) = out.create_temp(OsStr::new("saved")).unwrap();
+        let (record, error) = out.write_opened(file, temp, &[9u8; 64]);
+        assert!(error.is_none());
+        out.retained.push(record);
+        let result = out.save_identity(&golden_identity(), &golden_matcher(), false);
+        assert!(!result.saved(), "{result:?}");
+        assert_eq!(
+            result.cause.as_deref(),
+            Some(&b"publication verification failed; retained files are unverified"[..])
+        );
+        assert_eq!(result.unverified.len(), 2);
+        assert_eq!(
+            dir.entries().len(),
+            3,
+            "both retained files and the alias are kept"
+        );
+    }
+
+    // Go: TestUnsupportedLinkFallsBackToExclusiveCreate (the save half)
+    #[test]
+    fn an_unsupported_link_falls_back_to_exclusive_create_for_the_save() {
+        let dir = TempDir::new("fallback-save");
+        let (mut out, faults) = faulty(&dir.path().join("saved"));
+        faults.link_with(|_, _| Err(unsupported().wrap("link")));
+        out.preflight().unwrap();
+        assert!(out.exclusive);
+        let result = out.save_identity(&golden_identity(), &golden_matcher(), false);
+        assert_eq!(result.verified, [dir.path().join("saved")], "{result:?}");
+        assert_eq!(dir.entries(), ["saved", "saved.txt"]);
+        assert_eq!(read(&dir, "saved"), golden_bytes());
+        assert!(result.deviations.is_empty(), "{:?}", result.deviations);
+    }
 
     // Go: TestSaveIdentityPreservesWinnerAfterLateCollision
     #[test]
@@ -458,6 +723,51 @@ mod tests {
 
     // ---- the deadline, protection and location -------------------------------------------
 
+    // Go: TestRecoveryDeadlinePreventsFurtherFileOperations
+    #[test]
+    fn an_expired_recovery_deadline_stops_every_file_operation() {
+        let dir = TempDir::new("deadline");
+        let (mut out, faults) = faulty(&dir.path().join("saved"));
+        out.recovery_deadline = expired();
+        let result = out.save_identity(&golden_identity(), &golden_matcher(), false);
+        assert!(!result.saved());
+        assert_eq!(
+            faults.calls("open"),
+            0,
+            "the deadline permitted a secret file open"
+        );
+        assert!(dir.entries().is_empty());
+        let cause = String::from_utf8_lossy(result.cause.as_deref().unwrap()).into_owned();
+        assert!(
+            cause.ends_with("save recovery deadline reached between file operations"),
+            "{cause}"
+        );
+    }
+
+    // Go: TestProtectionIsRecheckedBeforeSecretWrite
+    #[test]
+    fn protection_is_rechecked_on_the_descriptor_before_any_secret_byte() {
+        let dir = TempDir::new("protection-recheck");
+        let (mut out, faults) = faulty(&dir.path().join("saved"));
+        out.preflight().unwrap();
+        // Calls are counted from the start, preflight included: this is the save's first chmod.
+        let first = faults.calls("chmod") + 1;
+        let writes = faults.calls("write");
+        faults.rule(FaultRule::new(
+            "chmod",
+            first,
+            injected("permission denied"),
+        ));
+        let result = out.save_identity(&golden_identity(), &golden_matcher(), false);
+        assert!(!result.saved());
+        assert_eq!(
+            faults.calls("write"),
+            writes,
+            "a secret was written before protection passed"
+        );
+        assert!(dir.entries().is_empty(), "{:?}", dir.entries());
+    }
+
     // Go: TestSaveRechecksDirectoryAfterLongSearch
     #[cfg(unix)]
     #[test]
@@ -511,7 +821,85 @@ mod tests {
         assert_eq!(result.verified, [original.join("saved")]);
     }
 
+    // ---- directory sync ------------------------------------------------------------------
+
+    // Go: TestUnsupportedDirectorySyncIsNoticeNotDeviation
+    #[cfg(unix)]
+    #[test]
+    fn an_unsupported_directory_sync_is_a_notice_not_a_deviation() {
+        let dir = TempDir::new("dirsync-notice");
+        let (mut out, faults) = faulty(&dir.path().join("saved"));
+        // Sync 1 is the identity temporary; 2 is the directory flush.
+        faults.rule(FaultRule::new("sync", 2, unsupported()));
+        let result = out.save_identity(&golden_identity(), &golden_matcher(), false);
+        assert!(result.saved() && result.deviations.is_empty(), "{result:?}");
+        assert!(result.unverified.is_empty());
+        assert_eq!(result.notices, [DIR_SYNC_UNSUPPORTED.as_bytes()]);
+        assert_eq!(
+            DIR_SYNC_UNSUPPORTED,
+            "directory sync unsupported on this filesystem; power-loss durability is not verified"
+        );
+    }
+
+    // Go: TestDirectorySyncIOErrorRemainsDeviation
+    #[cfg(unix)]
+    #[test]
+    fn a_real_directory_sync_failure_stays_a_deviation_after_each_entry() {
+        // The directory is flushed after the identity (sync 2) and after the sidecar (sync 4).
+        for nth in [2, 4] {
+            let dir = TempDir::new("dirsync-eio");
+            let (mut out, faults) = faulty(&dir.path().join("saved"));
+            faults.rule(FaultRule::new("sync", nth, injected("EIO")));
+            let result = out.save_identity(&golden_identity(), &golden_matcher(), false);
+            assert!(result.saved(), "{nth}: {result:?}");
+            assert!(result.notices.is_empty(), "{nth}: {:?}", result.notices);
+            assert_eq!(
+                joined(&result.deviations),
+                "directory sync/close: injected EIO",
+                "{nth}"
+            );
+        }
+    }
+
     // ---- results -------------------------------------------------------------------------
+
+    #[test]
+    fn retained_result_reports_what_is_left_without_writing() {
+        let dir = TempDir::new("retained-result");
+        let path = dir.path().join("saved");
+        let (mut out, faults) = faulty(&path);
+        faults.rule(FaultRule::new("sync", 0, injected("EIO")));
+        let identity = golden_identity();
+        let first = out.save_identity(&identity, &golden_matcher(), false);
+        assert!(!first.saved());
+        let temp = first.unverified[0].clone();
+        without_faults(&mut out, &path);
+        let before = dir.entries();
+        let result = out.retained_result(&identity);
+        // The copy verifies now: a verified recovery file, with a deviation that says why it is
+        // not the requested name. Go's `retainedResult` copies no deviations into the result.
+        assert_eq!(result.verified, std::slice::from_ref(&temp));
+        assert!(result.unverified.is_empty() && result.deviations.is_empty());
+        assert!(!result.internal && result.cause.is_none());
+        assert!(
+            joined(&out.deviations).contains(&format!(
+                "verified recovery file {} has no sidecar",
+                temp.display()
+            )),
+            "{:?}",
+            out.deviations
+        );
+        assert_eq!(
+            dir.entries(),
+            before,
+            "retained_result wrote or removed a file"
+        );
+        // With nothing retained there is nothing to report.
+        let dir = TempDir::new("retained-none");
+        let mut out = target(&dir);
+        let result = out.retained_result(&identity);
+        assert!(result.verified.is_empty() && result.unverified.is_empty());
+    }
 
     #[test]
     fn a_retained_file_of_a_wrong_content_is_unverified_and_one_that_is_gone_is_not_listed() {
@@ -530,6 +918,21 @@ mod tests {
         let result = out.retained_result(&identity);
         assert!(result.verified.is_empty());
         assert_eq!(result.unverified, [paths[1].clone()]);
+    }
+
+    #[test]
+    fn deviations_accumulate_across_saves_without_repeats() {
+        let dir = TempDir::new("accumulate");
+        let (mut out, faults) = faulty(&dir.path().join("saved"));
+        faults.rule(FaultRule::new("open", 0, injected("ENOSPC")));
+        let identity = golden_identity();
+        let first = out.save_identity(&identity, &golden_matcher(), false);
+        let second = out.save_identity(&identity, &golden_matcher(), false);
+        assert_eq!(
+            first.deviations, second.deviations,
+            "the same failure twice is one text"
+        );
+        assert_eq!(first.deviations.len(), 1);
     }
 
     #[test]
