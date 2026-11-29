@@ -1,7 +1,8 @@
 //! Command-line interface of lxmf-vanity.
 //!
-//! This build implements `--inspect`, `--help` and `--version`; every other mode stops with an
-//! error until the search and save paths exist. The startup order is Go's (`main` and
+//! This build implements `--inspect`, `--help`, `--version` and the modes that write no file
+//! (`--dry-run`, `--benchmark`, and a search that ends at its limit); a search that would save
+//! stops with an error until the save path exists. The startup order is Go's (`main` and
 //! `runWithDependencies`), with the FIPS policy of decision R-4 inserted where Go's self-test fails:
 //!
 //! 1. an unknown `GODEBUG` `fips140` value: exit 2;
@@ -9,7 +10,7 @@
 //! 3. `--version`;
 //! 4. best-effort process hardening;
 //! 5. the FIPS policy and the known-answer self-test (a failure is a normal `failed` result);
-//! 6. inspection, or the stop for a mode that is not implemented yet.
+//! 6. inspection, or the search run (`run.rs`).
 //!
 //! Signal handling belongs to the search path and is not installed here.
 #![forbid(unsafe_code)]
@@ -41,20 +42,15 @@ mod goparse;
 mod goquote;
 mod inspect;
 mod jsonw;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the search engine is wired into the run path by P3-05"
-    )
-)]
 mod os_entropy;
+mod progress;
 mod public_result;
+mod run;
 #[cfg_attr(
     not(test),
     expect(
         dead_code,
-        reason = "the search engine is wired into the run path by P3-05"
+        reason = "signals (P3-04) and the save path (P3-05) use the rest of the engine"
     )
 )]
 mod search;
@@ -67,13 +63,6 @@ mod search;
 )]
 mod sidecar;
 mod target_path;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the search and save texts are for P2-03 and P3-05"
-    )
-)]
 mod textfmt;
 mod version;
 
@@ -139,17 +128,7 @@ fn start(args: &[OsString]) -> u8 {
                 &fips,
                 config.json,
                 config.generator.as_bytes(),
-                |console, public| {
-                    let mode = if config.benchmark.is_some() {
-                        "benchmark"
-                    } else if config.dry_run {
-                        "dry-run"
-                    } else {
-                        "search"
-                    };
-                    let message = format!("this build does not implement {mode} yet");
-                    fail(console, config.json, public, message.as_bytes())
-                },
+                |console, public| run::run(console, public, &config),
             )
         }
     }
