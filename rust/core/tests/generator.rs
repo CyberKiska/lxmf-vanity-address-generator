@@ -322,6 +322,34 @@ fn rederived_signing_half_equals_a_full_derivation_for_all_131_vectors() {
     assert_eq!(count, 131);
 }
 
+#[test]
+fn derive_into_equals_derive_for_all_131_vectors_into_a_used_slot() {
+    // One slot, reused for every vector, starts from an unrelated identity.
+    let mut slot = Identity::derive(&CandidateInput::zeroed());
+    let mut count = 0;
+    for line in VECTORS.lines().skip(2) {
+        let raw = line.split(' ').next().unwrap();
+        let mut input = CandidateInput::zeroed();
+        for (byte, pair) in input
+            .as_mut_bytes()
+            .iter_mut()
+            .zip(raw.as_bytes().chunks(2))
+        {
+            *byte = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+        }
+        slot.derive_into(&input);
+        let fresh = Identity::derive(&input);
+        assert_eq!(slot.public(), fresh.public());
+        let (mut a, mut f) = ([0; 64], [0; 64]);
+        slot.private_file_bytes(&mut a);
+        fresh.private_file_bytes(&mut f);
+        assert_eq!(a, f);
+        assert!(slot.verify_consistency().is_ok());
+        count += 1;
+    }
+    assert_eq!(count, 131);
+}
+
 // Go: TestSegmentedDifferentialCorpus (through the generator)
 #[test]
 fn generator_second_candidate_equals_a_full_derivation_of_the_xored_input() {
