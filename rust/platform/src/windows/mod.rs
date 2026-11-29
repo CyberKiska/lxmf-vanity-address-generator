@@ -11,11 +11,13 @@
     reason = "NT file calls and Win32 handle queries are foreign functions"
 )]
 
+mod console;
 mod dir;
 mod file;
 mod meta;
 mod nt;
 
+pub(crate) use console::install_signals;
 pub(crate) use dir::Dir;
 pub(crate) use file::{
     effective_uid, harden_process, set_private_mode, stderr_is_char_device, sync_file,
