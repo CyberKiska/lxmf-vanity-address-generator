@@ -159,14 +159,21 @@ impl Identity {
             identity_hash: [0; 16],
             address: [0; 16],
         };
+        identity.derive_into(input);
+        identity
+    }
+
+    /// Like [`Identity::derive`], but overwrites `self` in place, so a worker
+    /// that reuses one slot never builds a second copy of the secrets on the
+    /// stack. Every field is replaced. Does not allocate.
+    pub fn derive_into(&mut self, input: &CandidateInput) {
         // Secrets are written straight into the identity, so the only extra
         // copy is the one dalek makes (and wipes) inside `x25519_public`.
-        identity.x25519_private.copy_from_slice(&input.0[..32]);
-        clamp_x25519(&mut identity.x25519_private);
-        identity.ed25519_seed.copy_from_slice(&input.0[32..]);
-        identity.x25519_public = x25519_public(&identity.x25519_private);
-        identity.refresh_signing_half();
-        identity
+        self.x25519_private.copy_from_slice(&input.0[..32]);
+        clamp_x25519(&mut self.x25519_private);
+        self.ed25519_seed.copy_from_slice(&input.0[32..]);
+        self.x25519_public = x25519_public(&self.x25519_private);
+        self.refresh_signing_half();
     }
 
     /// Port of `rederiveSigningHalf`: replace the seed and recompute the
@@ -382,6 +389,15 @@ mod tests {
         bytes[31] = 0x40;
         bytes[0] = 0;
         assert!(!Identity::from_file_bytes(&bytes).1);
+    }
+
+    #[test]
+    fn derive_into_overwrites_every_field_like_a_fresh_derivation() {
+        let mut slot = Identity::derive(&sequence_input());
+        let other = input_from(&core::array::from_fn(|i| 0xa0 ^ (i as u8).wrapping_mul(7)));
+        slot.derive_into(&other);
+        assert!(bool::from(slot.ct_eq_all(&Identity::derive(&other))));
+        assert!(slot.verify_consistency().is_ok());
     }
 
     #[test]

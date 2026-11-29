@@ -28,7 +28,7 @@ use lxmf_vanity_core::generator::{CandidateGenerator, GenerateError, InvalidSegm
 use lxmf_vanity_core::identity::Identity;
 use lxmf_vanity_core::matcher::Matcher;
 
-/// Go's `maxWorkerCount`; the same value as the argument parser's limit.
+/// Largest accepted worker count (`maxWorkerCount` in Go); the argument parser uses it too.
 pub const MAX_WORKERS: usize = 256;
 
 /// Go's `attemptFlushInterval`.

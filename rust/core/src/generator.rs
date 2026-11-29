@@ -138,7 +138,8 @@ impl CandidateGenerator {
                 if let Err(error) = source.fill(self.input.as_mut_bytes()) {
                     return Err(self.fail(error));
                 }
-                self.slot = Identity::derive(&self.input);
+                // In place: no by-value copy of the secrets on the stack.
+                self.slot.derive_into(&self.input);
                 self.input.as_mut_bytes().zeroize();
                 self.left = self.segment_length.saturating_sub(1);
             }
@@ -175,8 +176,9 @@ impl CandidateGenerator {
         self.left = 0;
         self.input.as_mut_bytes().zeroize();
         self.seed.zeroize();
-        // The old slot wipes itself when it is dropped by the assignment.
-        self.slot = Self::blank();
+        // `input` was just zeroed, so this overwrites the slot with the
+        // identity of an all-zero input, which holds no secret.
+        self.slot.derive_into(&self.input);
     }
 }
 
