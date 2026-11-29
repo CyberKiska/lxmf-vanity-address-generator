@@ -54,6 +54,14 @@ mod public_result;
     not(test),
     expect(
         dead_code,
+        reason = "the search engine is wired into the run path by P3-05"
+    )
+)]
+mod search;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
         reason = "the sidecar file is written by the save path (P3-02)"
     )
 )]
