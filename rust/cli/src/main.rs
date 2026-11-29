@@ -43,6 +43,14 @@ mod goquote;
 mod inspect;
 mod jsonw;
 mod os_entropy;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the save path (P3-02, P3-05) calls the output target"
+    )
+)]
+mod output;
 mod progress;
 mod public_result;
 mod run;
