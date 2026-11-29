@@ -510,22 +510,18 @@ fn diagnostics_go_to_stderr_and_stdout_stays_empty_even_with_json() {
 
 #[test]
 fn a_mode_that_is_not_implemented_yet_fails_through_the_normal_error_path() {
-    for (args, mode) in [
-        (vec!["--prefix", "a"], "search"),
-        (vec!["--prefix", "a", "--dry-run"], "dry-run"),
-        (vec!["--benchmark", "1ms"], "benchmark"),
-    ] {
-        let message = format!("this build does not implement {mode} yet");
-        let out = run(&args);
-        assert_eq!(code(&out), 1, "{args:?}");
-        assert_eq!(text(&out.stdout), "", "{args:?}");
-        assert_eq!(text(&out.stderr), format!("Error: {message}\n"), "{args:?}");
-        let mut json_args = args.clone();
-        json_args.push("--json");
-        let out = run(&json_args);
-        assert_eq!(code(&out), 1);
-        assert_eq!(text(&out.stdout), failed_json(&message));
-    }
+    // Dry-run and benchmark are implemented and tested in `modes_cli.rs`; saving is not yet.
+    let args = vec!["--prefix", "a"];
+    let message = "this build does not implement search yet";
+    let out = run(&args);
+    assert_eq!(code(&out), 1, "{args:?}");
+    assert_eq!(text(&out.stdout), "", "{args:?}");
+    assert_eq!(text(&out.stderr), format!("Error: {message}\n"), "{args:?}");
+    let mut json_args = args.clone();
+    json_args.push("--json");
+    let out = run(&json_args);
+    assert_eq!(code(&out), 1);
+    assert_eq!(text(&out.stdout), failed_json(message));
 }
 
 // ---------------------------------------------------------------------------------------
