@@ -17,9 +17,8 @@ use lxmf_vanity_core::matcher::validate_patterns;
 
 use crate::goparse::{self, NumError};
 use crate::goquote::{quote_into, quote_list_into};
+use crate::search::MAX_WORKERS;
 
-/// Largest accepted `--workers` value (`maxWorkerCount` in Go).
-pub(crate) const MAX_WORKERS: usize = 256;
 /// Exit status of every parse or validation error.
 pub(crate) const EXIT_USAGE: u8 = 2;
 
