@@ -138,7 +138,7 @@ signed-off entry that covers its toolchain and crate versions.
   subtle 2.6.1, zeroize 1.9.2. Backends: serial 64-bit field and scalar arithmetic on the secret
   paths of all three images; SHA-2 instructions on aarch64; runtime CPU detection for SHA on x86-64
   and aarch64 Linux.
-- **Run by:** the implementer of this procedure (AI-assisted). **Reviewed by:** _pending_.
+- **Run by:** the implementer of this procedure (AI-assisted). **Reviewed by:** not independently reviewed (owner decision 2026-12-02).
 
 #### Coverage
 
@@ -234,7 +234,7 @@ below the clock's resolution of about 42 ns that do not show up in the mean of m
 
 - **Source:** the commit that bumps `curve25519-dalek` to 5.1.0; our code unchanged. Toolchain and
   the other crates as in the baseline. This entry supersedes the baseline for 5.1.0.
-- **Run by:** the implementer of the bump (AI-assisted). **Reviewed by:** _pending_.
+- **Run by:** the implementer of the bump (AI-assisted). **Reviewed by:** not independently reviewed (owner decision 2026-12-02).
 - **Generated code:** the same three targets. A 5.0.0 build on the same machine matched the old
   record, so the differences come from the bump. The full candidate listings were compared between
   the two versions, ignoring addresses, immediates, source line numbers and the version in paths.
@@ -672,7 +672,8 @@ Both used the RustSec advisory database `9f3c50ad6a9b0dd1c74c5a15e16df52c7e29604
 ### curve25519-dalek 5.0.0 to 5.1.0
 
 Source diff of the published crates, read on 2026-12-02 by the implementer (AI-assisted);
-**reviewed by:** _pending_.
+**reviewed by:** not independently reviewed (owner decision 2026-12-02). The orchestrator
+checked that `build.rs` is byte-identical and that no added line has `unsafe`, `asm!` or `include!`.
 
 - Checksum in `Cargo.lock`: `94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f`. No
   other package, version or feature changed.

@@ -35,28 +35,28 @@ BUILD_TIME_REVIEW = {
     "curve25519-dalek 5.1.0": (
         "Build script: reads Cargo's target settings and the rustc version (through `rustc_version`) "
         "and emits cfg flags that select the field size and the curve backend. It selects AVX-512 "
-        "when the target features `avx512ifma` and `avx512vl` are on.", "pending", "pending"),
+        "when the target features `avx512ifma` and `avx512vl` are on.", "none (owner decision 2026-12-02)", "-"),
     "curve25519-dalek-derive 0.1.1": (
         "Procedural macro: rewrites annotated items into `#[target_feature]` functions and safe "
-        "wrappers for the SIMD backends. It only transforms tokens.", "pending", "pending"),
+        "wrappers for the SIMD backends. It only transforms tokens.", "none (owner decision 2026-12-02)", "-"),
     "getrandom 0.4.3": (
-        "Build script: sets one cfg flag when the memory sanitizer is on.", "pending", "pending"),
+        "Build script: sets one cfg flag when the memory sanitizer is on.", "none (owner decision 2026-12-02)", "-"),
     "libc 0.2.191": (
         "Build script: runs `rustc --version` and emits cfg flags from the target settings. It runs "
         "`freebsd-version` or `emcc` only for FreeBSD CI or Emscripten, which are not release "
-        "targets.", "pending", "pending"),
+        "targets.", "none (owner decision 2026-12-02)", "-"),
     "proc-macro2 1.0.107": (
         "Build script: runs `rustc --version` and compiles its own probe files into `OUT_DIR`, then "
-        "deletes them, to emit cfg flags.", "pending", "pending"),
+        "deletes them, to emit cfg flags.", "none (owner decision 2026-12-02)", "-"),
     "quote 1.0.47": (
-        "Build script: runs `rustc --version` and emits cfg flags.", "pending", "pending"),
+        "Build script: runs `rustc --version` and emits cfg flags.", "none (owner decision 2026-12-02)", "-"),
     "rustix 1.1.6": (
         "Build script: compiles small probe snippets with rustc into `OUT_DIR`, then deletes the "
         "output, and emits cfg flags that select the Linux system-call or libc backend.",
-        "pending", "pending"),
+        "none (owner decision 2026-12-02)", "-"),
     "signal-hook 0.4.6": (
         "Build script: empty with the enabled features. It compiles a C file only with "
-        "`extended-siginfo-raw`, which is off.", "pending", "pending"),
+        "`extended-siginfo-raw`, which is off.", "none (owner decision 2026-12-02)", "-"),
 }
 
 
