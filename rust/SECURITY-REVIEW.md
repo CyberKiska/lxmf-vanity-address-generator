@@ -259,7 +259,8 @@ below the clock's resolution of about 42 ns that do not show up in the mean of m
 
 - **Source:** `5489be9`: segmented mode reads up to 64 seeds (2 KiB) per OS call. Toolchain and crates
   as in the previous entry. This entry supersedes it for this code.
-- **Run by:** the implementer of the change (AI-assisted). **Reviewed by:** _pending_.
+- **Run by:** the implementer of the change (AI-assisted). **Reviewed by:** not
+  independently reviewed (owner decision 2026-12-02); orchestrator review only.
 - **Generated code:** the same three targets. Candidate totals (branch, loop, indexed, indirect,
   call): `aarch64-apple-darwin` 73, 52, 15, 2, 297; `x86_64-unknown-linux-gnu` 125, 41, 128, 6, 325;
   `aarch64-unknown-linux-gnu` 78, 59, 14, 2, 303. The new and moved candidates come from the
