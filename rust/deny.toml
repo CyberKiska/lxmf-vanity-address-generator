@@ -1,0 +1,30 @@
+# Advisory policy for the committed Cargo.lock, read by the pinned cargo-deny:
+#
+#   cd rust && cargo-deny --locked check -D index-failure -D index-cache-load-failure advisories
+#
+# The two -D flags make a failed yanked-version lookup fail the run.
+#
+# Pinned release: cargo-deny 0.22.2, from
+# https://github.com/EmbarkStudios/cargo-deny/releases/tag/0.22.2
+# Verify the SHA-256 of the archive before running anything from it:
+#   901e729e66a544985d85762b75d6e109e06a67372c8176a4faf7ef30ec2468cd  cargo-deny-0.22.2-aarch64-apple-darwin.tar.gz
+#   9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf  cargo-deny-0.22.2-x86_64-unknown-linux-musl.tar.gz
+# .github/workflows/rust.yml uses the Linux archive.
+#
+# Without a [graph] table every package in Cargo.lock that any platform can use
+# is checked, not only the five release targets. Licenses and sources are
+# checked by scripts/rust_inventory.py and scripts/check_rust_deps.py.
+
+[advisories]
+# Vulnerability advisories are always errors.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+
+# Exceptions need the owner's approval, and `scripts/rust_inventory.py --check`
+# requires every field below. cargo-deny reports the advisory again after
+# `expiry`, and the script fails too. A yanked version has no advisory id, so it
+# cannot be excepted; replace it instead.
+#
+#   { id = "RUSTSEC-YYYY-NNNN", reason = "<why this is acceptable>; approved by <name>", expiry = "YYYY-MM-DD" },
+ignore = []

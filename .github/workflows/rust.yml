@@ -61,6 +61,65 @@ jobs:
         shell: bash
         run: python scripts/gen_rust_test_vectors.py --check
 
+  # Third-party inventory, license notices and RustSec advisories. They read Cargo.lock and
+  # cargo metadata for every release target, so one runner is enough.
+  supply-chain:
+    name: Rust supply chain
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      # Must match the record in rust/deny.toml (workflow_test.py checks it).
+      CARGO_DENY_VERSION: 0.22.2
+      CARGO_DENY_SHA256: 9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
+      CARGO_DENY_URL: https://github.com/EmbarkStudios/cargo-deny/releases/download
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.14'
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          cargo -V
+      - name: Fetch the locked crates
+        shell: bash
+        working-directory: rust
+        run: cargo fetch --locked
+      - name: Test the third-party inventory script
+        shell: bash
+        run: python -m unittest rust_inventory_test
+      - name: Check the inventory, license notices and advisory exceptions
+        shell: bash
+        run: python scripts/rust_inventory.py --check
+      - name: Download the pinned cargo-deny and verify its sha256
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="cargo-deny-$CARGO_DENY_VERSION-x86_64-unknown-linux-musl"
+          mkdir "$RUNNER_TEMP/cargo-deny"
+          cd "$RUNNER_TEMP/cargo-deny"
+          curl -sSfL --max-time 300 -o cargo-deny.tar.gz "$CARGO_DENY_URL/$CARGO_DENY_VERSION/$name.tar.gz"
+          # An exact comparison: `sha256sum -c` can accept a malformed digest line.
+          test "$(sha256sum cargo-deny.tar.gz | cut -d' ' -f1)" = "$CARGO_DENY_SHA256"
+          tar -xzf cargo-deny.tar.gz --strip-components=1 "$name/cargo-deny"
+      - name: Check RustSec advisories and yanked versions
+        shell: bash
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          status=0
+          "$RUNNER_TEMP/cargo-deny/cargo-deny" --locked check -D index-failure -D index-cache-load-failure advisories || status=$?
+          for database in "${CARGO_HOME:-$HOME/.cargo}"/advisory-dbs/*/; do
+            git -C "$database" log -1 --format='RustSec advisory database %H (%cI)' | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$status"
+
   # The Rust command-line tool against the pinned Go release, on every native release target.
   differential:
     name: Rust against Go reference (${{ matrix.goos }}/${{ matrix.goarch }})

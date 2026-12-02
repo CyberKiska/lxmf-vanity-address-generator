@@ -1,6 +1,7 @@
 """Parse workflows and execute gating logic with disposable command stubs."""
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 import unittest
@@ -97,6 +99,67 @@ class WorkflowPolicyTests(unittest.TestCase):
                          "cargo test --workspace --locked", "scripts/check_rust_deps.py",
                          "-m unittest check_rust_deps_test"):
             self.assertIn(required, commands)
+
+    def test_supply_chain_job_is_read_only_pinned_and_secretless(self):
+        workflow = self.workflows["rust"]
+        job = workflow["jobs"]["supply-chain"]
+        self.assertEqual(job["permissions"], {"contents": "read"})
+        self.assertNotIn("if", job)
+        for forbidden in ("secrets.", "token", "actions/cache", "pull_request_target", "cargo install"):
+            self.assertNotIn(forbidden, json.dumps(job))
+        # Only actions that the other Rust jobs already pin.
+        reviewed = {s["uses"] for s in workflow["jobs"]["check"]["steps"] if "uses" in s}
+        for step in job["steps"]:
+            self.assertNotIn("if", step)
+            self.assertNotIn("continue-on-error", step)
+            if "uses" in step:
+                self.assertIn(step["uses"], reviewed)
+                self.assertNotIn("cache", str(step.get("with", {})))
+        self.assertIs(job["steps"][0]["with"]["persist-credentials"], False)
+        names = [s.get("name", "") for s in job["steps"]]
+        order = [next(i for i, name in enumerate(names) if name.startswith(prefix))
+                 for prefix in ("Fetch the locked", "Test the third-party", "Check the inventory",
+                                "Download the pinned cargo-deny", "Check RustSec")]
+        self.assertEqual(order, sorted(order))
+        runs = [job["steps"][i]["run"] for i in order]
+        self.assertEqual(runs[0], "cargo fetch --locked")
+        self.assertEqual(runs[1], "python -m unittest rust_inventory_test")
+        self.assertEqual(runs[2], "python scripts/rust_inventory.py --check")
+        self.assertIn('"$RUNNER_TEMP/cargo-deny/cargo-deny" --locked check -D index-failure '
+                      '-D index-cache-load-failure advisories || status=$?', runs[4])
+        self.assertIn('exit "$status"', runs[4])
+        # The workflow runs the release that rust/deny.toml records.
+        record = (Path(__file__).parent / "rust/deny.toml").read_text(encoding="utf-8")
+        env = job["env"]
+        self.assertIn(f"{env['CARGO_DENY_SHA256']}  cargo-deny-{env['CARGO_DENY_VERSION']}"
+                      "-x86_64-unknown-linux-musl.tar.gz", record)
+        self.assertEqual(env["CARGO_DENY_URL"], "https://github.com/EmbarkStudios/cargo-deny/releases/download")
+
+    def test_cargo_deny_is_unpacked_only_when_its_sha256_matches(self):
+        job = self.workflows["rust"]["jobs"]["supply-chain"]
+        step = next(s for s in job["steps"] if s.get("name", "").startswith("Download the pinned cargo-deny"))
+        for tool in ("curl", "sha256sum", "tar"):
+            if subprocess.run([BASH, "-c", f"command -v {tool}"], capture_output=True).returncode:
+                self.skipTest(f"requires {tool}")
+        name = "cargo-deny-9.9.9-x86_64-unknown-linux-musl"
+        with tempfile.TemporaryDirectory() as directory:
+            release = Path(directory, "releases/9.9.9")
+            release.mkdir(parents=True)
+            with tarfile.open(release / f"{name}.tar.gz", "w:gz") as archive:
+                member = tarfile.TarInfo(f"{name}/cargo-deny")
+                member.size, member.mode = 4, 0o755
+                archive.addfile(member, io.BytesIO(b"stub"))
+            good = hashlib.sha256((release / f"{name}.tar.gz").read_bytes()).hexdigest()
+            for attempt, (digest, passes) in enumerate(((good, True), ("0" * 64, False), ("", False))):
+                with self.subTest(digest=digest):
+                    temp = Path(directory, f"runner{attempt}")
+                    temp.mkdir()
+                    env = dict(os.environ, RUNNER_TEMP=temp.as_posix(), CARGO_DENY_VERSION="9.9.9",
+                               CARGO_DENY_SHA256=digest, CARGO_DENY_URL=release.parent.as_uri())
+                    result = subprocess.run([BASH, "-c", step["run"]], cwd=directory, env=env,
+                                            capture_output=True, text=True, timeout=60)
+                    self.assertEqual(result.returncode == 0, passes, result.stderr)
+                    self.assertEqual((temp / "cargo-deny/cargo-deny").is_file(), passes)
 
     def test_conformance_steps_run_the_verified_artifact_isolated_on_every_target(self):
         workflow = self.workflows["build-binaries"]
