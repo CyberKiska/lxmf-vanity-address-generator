@@ -9,7 +9,7 @@ permissions:
 
 env:
   # Must equal the channel in rust/rust-toolchain.toml (workflow_test.py checks it).
-  RUSTUP_TOOLCHAIN: 1.100.0
+  RUSTUP_TOOLCHAIN: 1.100.1
 
 jobs:
   check:
@@ -31,7 +31,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy --no-self-update
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy --component llvm-tools --no-self-update
           rustc -Vv
           cargo -V
       - name: Check formatting
@@ -89,7 +89,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component llvm-tools --no-self-update
           rustc -Vv
           cargo -V
       - name: Download the pinned release asset and verify its sha256
