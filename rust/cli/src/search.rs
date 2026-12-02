@@ -334,6 +334,9 @@ impl Searcher {
             if shared.stop.is_stopped() {
                 break;
             }
+            // How many candidates the generator may read seeds ahead for:
+            // never more than this worker has reserved.
+            let mut wanted = u64::MAX;
             if self.max_attempts != 0 {
                 if budget == 0 {
                     budget = self.reserve(shared.batch);
@@ -343,9 +346,10 @@ impl Searcher {
                         break;
                     }
                 }
+                wanted = budget;
                 budget -= 1;
             }
-            let candidate = match generator.next(shared.source) {
+            let candidate = match generator.next_of(shared.source, wanted) {
                 Ok(candidate) => candidate,
                 Err(error) => {
                     shared.fail(SearchError::Entropy(error));
@@ -756,6 +760,26 @@ mod tests {
         assert!(matches!(outcome, SearchOutcome::Found { .. }));
         assert!(stop.is_stopped());
         assert_eq!(stop.reason(), None);
+    }
+
+    // The worker reads seeds ahead only for candidates it has reserved, so a
+    // capped run draws exactly what Go draws: 64 bytes per segment start and
+    // 32 per later candidate.
+    #[test]
+    fn a_capped_run_draws_no_byte_beyond_its_attempts() {
+        for length in [3u32, 65_536] {
+            for cap in [1u64, 2, 63, 64, 65, 130, 1031] {
+                let searcher = Searcher::new(cap, Mode::Segmented { length }, None);
+                let source = Repeating::new();
+                assert!(matches!(run(&searcher, 1, &source), SearchOutcome::Limit));
+                let starts = cap.div_ceil(u64::from(length));
+                assert_eq!(
+                    source.served.load(Ordering::Relaxed),
+                    32 * cap + 32 * starts,
+                    "length {length} cap {cap}"
+                );
+            }
+        }
     }
 
     #[test]

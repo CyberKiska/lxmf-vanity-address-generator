@@ -1,11 +1,13 @@
 """Prove the Rust dependency guard detects each failure case, using synthetic cargo metadata only."""
 
+import contextlib
 import copy
+import io
 import unittest
 
 from scripts.check_rust_deps import (CRATES_IO, check_build_config, check_build_time, check_features,
                                      check_members, check_packages, check_sources, check_target,
-                                     generate, snapshot)
+                                     generate, shipping_environment, snapshot)
 
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 TARGET = "aarch64-apple-darwin"
@@ -135,7 +137,8 @@ class DependencyGuardTests(unittest.TestCase):
 
 class BuildConfigTests(unittest.TestCase):
     def test_backend_cfgs_in_rustflags_variables_are_rejected(self):
-        for name in ("getrandom_backend", "curve25519_dalek_backend", "curve25519_dalek_bits"):
+        for name in ("getrandom_backend", "curve25519_dalek_backend", "curve25519_dalek_bits",
+                     "sha2_backend", "sha2_256_backend", "sha2_512_backend"):
             for variable in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS"):
                 with self.subTest(name=name, variable=variable):
                     value = f'-C opt-level=3\x1f--cfg\x1f{name}="x"'
@@ -146,6 +149,35 @@ class BuildConfigTests(unittest.TestCase):
         text = '[build]\nrustflags = ["--cfg", "getrandom_backend=\\"rdrand\\""]\n'
         self.assertEqual(check_build_config({}, {"/work/.cargo/config.toml": text}),
                          ["Cargo config /work/.cargo/config.toml sets getrandom_backend"])
+
+    def test_the_override_variable_admits_only_the_portable_fallbacks_with_a_warning(self):
+        flags = '--cfg curve25519_dalek_backend="serial" --cfg sha2_backend="soft"'
+        allow = "LXMF_VANITY_ALLOW_BACKEND_OVERRIDE"
+        for value in (None, "", "0", "true"):
+            environment = {"RUSTFLAGS": flags} | ({} if value is None else {allow: value})
+            with self.subTest(value=value):
+                self.assertEqual(len(check_build_config(environment, {})), 2)
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            self.assertEqual(check_build_config({"RUSTFLAGS": flags, allow: "1"}, {}), [])
+        self.assertEqual(errors.getvalue().count("warning: RUSTFLAGS sets "), 2)
+        for other in ('getrandom_backend="custom"', 'curve25519_dalek_backend="simd"',
+                      'curve25519_dalek_bits="32"', 'sha2_256_backend="soft"', 'sha2_backend="riscv-zknh"'):
+            with self.subTest(other=other), contextlib.redirect_stderr(io.StringIO()):
+                found = check_build_config({"RUSTFLAGS": f"{flags} --cfg {other}", allow: "1"}, {})
+                self.assertEqual(found, [f"environment variable RUSTFLAGS sets {other.split('=')[0]}"])
+        # A Cargo config file is never excused.
+        self.assertEqual(len(check_build_config({allow: "1"}, {"/c": flags})), 2)
+
+    def test_the_graph_is_resolved_without_the_allowed_fallbacks_only(self):
+        allow = "LXMF_VANITY_ALLOW_BACKEND_OVERRIDE"
+        flags = '-D warnings --cfg curve25519_dalek_backend="serial" --cfg sha2_backend="soft"'
+        self.assertEqual(shipping_environment({"RUSTFLAGS": flags, allow: "1"})["RUSTFLAGS"].split(),
+                         ["-D", "warnings"])
+        encoded = '--cfg\x1fsha2_backend="soft"'
+        self.assertEqual(shipping_environment({"CARGO_ENCODED_RUSTFLAGS": encoded, allow: "1"}),
+                         {"CARGO_ENCODED_RUSTFLAGS": "", allow: "1"})
+        self.assertEqual(shipping_environment({"RUSTFLAGS": flags}), {"RUSTFLAGS": flags})
 
     def test_unrelated_flags_and_variables_are_accepted(self):
         environment = {"RUSTFLAGS": "-D warnings", "PATH": "getrandom_backend", "CARGO_HOME": "/x"}

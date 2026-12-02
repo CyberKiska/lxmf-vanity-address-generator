@@ -24,11 +24,11 @@ A secret is a private key, a seed or candidate input bytes. Symbol names are tho
 | Scalar reduction | `curve25519-dalek` `Scalar52::sub` (the RUSTSEC-2024-0344 site) | inlined into the same function as the seed expansion | the borrow becomes a mask; no branch |
 | Ed25519 base multiplication | as X25519 | `Identity::refresh_signing_half` and the dalek symbols above | as X25519 |
 | Hashing of public keys (SHA-256) | `sha2` | `Identity::refresh_signing_half`, `sha2::sha256::compress256` | public data; listed because it shares the function |
-| Our byte copies of secrets | `Identity::derive_into`, `private_file_bytes`, `take_winner`, `CandidateGenerator::next` | inlined into the search worker closure, `run::run`, `OutputTarget::save_identity` | fixed lengths; no branch on content |
+| Our byte copies of secrets | `Identity::derive_into`, `private_file_bytes`, `take_winner`, `CandidateGenerator::next_of` (including the waiting seeds) | inlined into the search worker closure, `run::run`, `OutputTarget::save_identity` | fixed lengths; no branch on content |
 | Save gate comparison | `verify_consistency`, `ct_eq_all` | `Identity::ct_eq_all`; the call is inlined into `OutputTarget::save_identity` | all six fields compared, no early exit |
 | Read-back comparison | `output/mod.rs` `verify_open` | inlined into `OutputTarget::verify_owned` | loop count depends on the length only |
 | Base64 and Base32 export encoders | `cli/src/encode.rs` | inlined into `OutputTarget::save_identity` | no lookup table; branches depend on lengths only |
-| Wiping | `zeroize`, `Drop` for `Identity`, `CandidateInput`, `SidecarBuf`; `Zeroizing` buffers | `Identity::drop`, `CandidateGenerator::wipe`, `drop_glue<Zeroizing<..>>`, wipe loops inside the functions above | loop count depends on the length only |
+| Wiping | `zeroize`, `CandidateGenerator::forget_segment`, `Drop` for `Identity`, `CandidateInput`, `SidecarBuf`; `Zeroizing` buffers | `Identity::drop`, `CandidateGenerator::wipe`, `drop_glue<Zeroizing<..>>`, wipe loops inside the functions above | loop count depends on the length only |
 
 Not secret-dependent, and so not required to be constant time:
 
@@ -255,6 +255,49 @@ below the clock's resolution of about 42 ns that do not show up in the mean of m
 | Ed25519 key generation | 12.0 µs | 2.31 | 1.58 | 1.61 |
 | Export encoders (16 times per measurement) | 4.5 µs | 1.61 | 0.87 | 1.39 |
 
+### Re-run on batched seed reads, 2026-12-02
+
+- **Source:** `5489be9`: segmented mode reads up to 64 seeds (2 KiB) per OS call. Toolchain and crates
+  as in the previous entry. This entry supersedes it for this code.
+- **Run by:** the implementer of the change (AI-assisted). **Reviewed by:** not
+  independently reviewed (owner decision 2026-12-02); orchestrator review only.
+- **Generated code:** the same three targets. Candidate totals (branch, loop, indexed, indirect,
+  call): `aarch64-apple-darwin` 73, 52, 15, 2, 297; `x86_64-unknown-linux-gnu` 125, 41, 128, 6, 325;
+  `aarch64-unknown-linux-gnu` 78, 59, 14, 2, 303. The new and moved candidates come from the
+  batching:
+  - branches and loops in the search worker closure: the refill test and the batch size, computed
+    from `used`, `filled`, the candidates left in the segment, the caller's remaining reservation and
+    the success of the entropy source (class D);
+  - a `panic_bounds_check` on `seeds[used]`, a public index. It is kept on purpose: wrapping the
+    index would turn an indexing bug into reuse of a wiped, all-zero seed;
+  - x86-64 only: two `movups` loads of the seed in slot `used`, and 32 `movb` stores that wipe that
+    slot, all at a public index (D);
+  - `memset` or `bzero` in `forget_segment`: the bulk wipe of the whole seed array, fixed length;
+  - `memcpy` while the generator (now 2272 bytes) is built, before it holds a secret;
+  - indirect calls: the entropy source through its trait object and, on x86-64, `memcpy` through a
+    register.
+  No branch or address depends on a seed or a key.
+- **`Scalar52::sub`:** no conditional branch and no call among the instructions attributed to
+  `u64/scalar.rs:177-204` on all three targets. In the `aarch64-apple-darwin` listing the borrow
+  still goes through `subtle::black_box` into a mask.
+- **Secret lifetime** (not observable, so not in `DEVIATIONS.md`): up to 64 seeds that have not been
+  used yet now wait in the worker's generator, where there was at most one before. Each is wiped as
+  soon as it is used; the whole array is wiped when a winner is taken, on an entropy failure and when
+  the generator is dropped. With an attempt cap a batch never exceeds the worker's reservation.
+  Without one, up to 63 seeds that were read are discarded unused at a stop. If the OS random source
+  fails, up to one batch fewer candidates have been tried than with one read per candidate.
+- **Not repeated:** the comparison of the profiling build against the release build.
+- **Timing:** the same Apple M1, mains power, low-power mode off, desktop session open (load average
+  2.5 to 2.8, no other process above 19 % of a core). Three runs of 10^6 measurements, all PASS. The
+  tool does not time the generator.
+
+| Operation | Mean time | Run 1 | Run 2 | Run 3 |
+|---|---|---|---|---|
+| Control (leaks on purpose; must exceed 10) | 343 / 22 ns | 10345 | 10338 | 10322 |
+| X25519 base multiplication | 11.6 µs | 0.81 | 1.91 | 1.71 |
+| Ed25519 key generation | 11.8 µs | 1.64 | 1.12 | 0.82 |
+| Export encoders (16 times per measurement) | 4.5 µs | 2.39 | 1.39 | 1.39 |
+
 ## Reviewed generated code
 
 Read by `scripts/check_asm_patterns.py`. Each line is `count | kind | instruction or callee |
@@ -264,8 +307,10 @@ source file | function`. Change a block only after reviewing the difference (see
 
 ```ct-baseline aarch64-apple-darwin
 1 | branch | b.hi | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
+1 | branch | b.hs | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | branch | b.lo | library/core/src/iter/range.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | branch | b.ls | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | branch | b.ne | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | branch | b.ne | curve25519-dalek-5.1.0/src/backend/serial/u64/field.rs | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow2k
 1 | branch | b.ne | library/core/src/iter/range.rs | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
 1 | branch | cbnz | core/src/generator.rs | lxmf_vanity::run::run
@@ -293,7 +338,10 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | <lxmf_vanity_core::generator::CandidateGenerator>::wipe
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | <lxmf_vanity_core::identity::Identity>::from_file_bytes
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | call | _bzero | - | <lxmf_vanity_core::generator::CandidateGenerator>::wipe
+1 | call | _bzero | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | call | core::panicking::panic_bounds_check | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
+1 | call | core::panicking::panic_bounds_check | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | call | lxmf_vanity::goquote::quote_into | - | lxmf_vanity::sidecar::write_public_identity_info
 1 | call | lxmf_vanity::sidecar::write_public_identity_info | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | subtle::black_box::<u8> | - | <lxmf_vanity::output::OutputTarget>::verify_owned
@@ -304,8 +352,8 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | loop | b.hi | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::run::run
 1 | loop | b.hi | library/core/src/intrinsics/mod.rs | lxmf_vanity::run::run
 1 | loop | b.hi | library/core/src/num/mod.rs | lxmf_vanity::run::run
+1 | loop | b.hs | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | b.lo | cli/src/jsonw.rs | lxmf_vanity::jsonw::push_string
-1 | loop | b.lo | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | b.ls | library/core/src/slice/index.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | b.ne | cli/src/jsonw.rs | lxmf_vanity::jsonw::push_string
 1 | loop | b.ne | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
@@ -315,6 +363,7 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | loop | b.ne | library/core/src/iter/adapters/zip.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 1 | loop | cbnz | cli/src/jsonw.rs | lxmf_vanity::jsonw::push_string
 1 | loop | cbnz | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | loop | cbnz | library/core/src/num/uint_macros.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | cbz | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | cbz | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 1 | loop | cbz | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::run::run
@@ -322,6 +371,7 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | loop | cbz | library/core/src/time.rs | lxmf_vanity::run::run
 1 | loop | tbnz | library/std/src/sync/once_lock.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | tbz | cli/src/output/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
+1 | loop | tbz | library/core/src/option.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 10 | branch | b.eq | library/alloc/src/vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 10 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501
 171 | call | subtle::black_box::<u8> | - | <lxmf_vanity_core::identity::Identity>::ct_eq_all
@@ -340,6 +390,7 @@ source file | function`. Change a block only after reviewing the difference (see
 2 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | lxmf_vanity::startup_checks
 2 | call | _bzero | - | <lxmf_vanity::output::OutputTarget>::save_identity
+2 | call | _memcpy | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | call | subtle::black_box::<u8> | - | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
 2 | call | subtle::black_box::<u8> | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
 2 | indexed | ldrb | curve25519-dalek-5.1.0/src/edwards.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
@@ -352,7 +403,6 @@ source file | function`. Change a block only after reviewing the difference (see
 2 | loop | b.ne | library/std/src/sync/once_lock.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | loop | cbnz | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 2 | loop | cbnz | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::run::run
-2 | loop | tbz | library/core/src/option.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 21 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 3 | branch | b.hi | cli/src/encode.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 3 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <&curve25519_dalek::edwards::EdwardsPoint as core::ops::arith::Add<&curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::add
@@ -376,12 +426,14 @@ source file | function`. Change a block only after reviewing the difference (see
 ```ct-baseline x86_64-unknown-linux-gnu
 1 | branch | ja | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 1 | branch | ja | library/core/src/slice/index.rs | sha2::sha512::x86_avx2::compress
+1 | branch | jae | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | branch | jb | library/core/src/iter/range.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | branch | jb | library/core/src/slice/index.rs | sha2::sha512::x86_avx2::compress
 1 | branch | jbe | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | branch | je | cli/src/sidecar.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | branch | je | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | branch | je | library/core/src/iter/traits/iterator.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
+1 | branch | je | library/core/src/num/uint_macros.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | branch | je | library/core/src/slice/iter/macros.rs | lxmf_vanity::run::run
 1 | branch | jne | curve25519-dalek-5.1.0/src/backend/serial/u64/field.rs | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow2k
 1 | branch | jne | library/core/src/iter/range.rs | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
@@ -407,12 +459,14 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | <lxmf_vanity_core::identity::Identity>::from_file_bytes
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | call | core::panicking::panic_bounds_check | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
+1 | call | core::panicking::panic_bounds_check | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | call | core::slice::index::slice_index_fail | - | sha2::sha512::x86_avx2::compress
 1 | call | lxmf_vanity::goquote::quote_into | - | lxmf_vanity::sidecar::write_public_identity_info
 1 | call | lxmf_vanity::sidecar::write_public_identity_info | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | memcpy | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | memcpy | - | <lxmf_vanity_core::generator::CandidateGenerator>::blank
-1 | call | memcpy | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | call | memset | - | <lxmf_vanity_core::generator::CandidateGenerator>::wipe
+1 | call | memset | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | call | sha2::sha256::shani_cpuid::init_get::init_inner | - | sha2::sha256::compress256
 1 | call | sha2::sha256::x86_sha::compress | - | sha2::sha256::compress256
 1 | call | sha2::sha512::avx2_cpuid::init_get::init_inner | - | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
@@ -430,12 +484,13 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | loop | ja | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | ja | library/core/src/intrinsics/mod.rs | lxmf_vanity::run::run
 1 | loop | ja | library/core/src/option.rs | lxmf_vanity::run::run
+1 | loop | jae | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | jb | cli/src/jsonw.rs | lxmf_vanity::jsonw::push_string
-1 | loop | jb | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | je | cli/src/output/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 1 | loop | je | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | je | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 1 | loop | je | library/core/src/num/mod.rs | lxmf_vanity::run::run
+1 | loop | je | library/core/src/option.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | je | library/core/src/slice/iter/macros.rs | lxmf_vanity::public_result::push_hex_field
 1 | loop | je | library/core/src/slice/iter/macros.rs | lxmf_vanity::run::run
 1 | loop | je | library/core/src/time.rs | lxmf_vanity::run::run
@@ -478,12 +533,11 @@ source file | function`. Change a block only after reviewing the difference (see
 2 | call | memset | - | <lxmf_vanity::output::OutputTarget>::save_identity
 2 | call | subtle::black_box::<u8> | - | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
 2 | indexed | addb | curve25519-dalek-5.1.0/src/scalar.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
+2 | indexed | movups | core/src/identity.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | indexed | movups | library/core/src/ptr/mod.rs | <lxmf_vanity::search::SearchError as alloc::string::SpecToString>::spec_to_string
 2 | indexed | movzbl | curve25519-dalek-5.1.0/src/edwards.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
-2 | indirect | callq | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | indirect | callq | library/core/src/mem/mod.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | loop | ja | library/core/src/num/mod.rs | lxmf_vanity::run::run
-2 | loop | je | library/core/src/option.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | loop | je | library/core/src/ptr/mod.rs | lxmf_vanity::run::run
 21 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 3 | branch | jbe | library/core/src/slice/index.rs | <lxmf_vanity::output::OutputTarget>::save_identity
@@ -491,7 +545,6 @@ source file | function`. Change a block only after reviewing the difference (see
 3 | branch | je | library/core/src/slice/index.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 3 | branch | je | sha2-0.11.1/src/sha256.rs | sha2::sha256::compress256
 3 | branch | je | sha2-0.11.1/src/sha512.rs | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
-3 | branch | jne | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 3 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <&curve25519_dalek::edwards::EdwardsPoint as core::ops::arith::Add<&curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::add
 3 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
 3 | call | <lxmf_vanity_core::generator::CandidateGenerator>::wipe | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
@@ -500,11 +553,14 @@ source file | function`. Change a block only after reviewing the difference (see
 3 | indexed | addq | library/core/src/num/uint_macros.rs | sha2::sha512::x86_avx2::compress
 3 | indexed | movl | library/core/src/ptr/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 3 | loop | jne | library/std/src/sync/once_lock.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+32 | indexed | movb | library/core/src/ptr/mod.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+4 | branch | jne | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 4 | branch | jne | library/core/src/iter/range.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 4 | branch | jne | library/core/src/slice/iter/macros.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 4 | call | <curve25519_dalek::backend::serial::curve_models::ProjectivePoint>::double | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 4 | call | memcpy | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 4 | indexed | movb | curve25519-dalek-5.1.0/src/scalar.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
+4 | indirect | callq | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 5 | indexed | movups | library/core/src/ptr/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 7 | branch | jbe | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 7 | call | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow2k | - | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501
@@ -522,8 +578,10 @@ source file | function`. Change a block only after reviewing the difference (see
 ```ct-baseline aarch64-unknown-linux-gnu
 1 | branch | b.hi | cli/src/encode.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | branch | b.hi | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
+1 | branch | b.hs | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | branch | b.lo | library/core/src/iter/range.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | branch | b.ls | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | branch | b.ne | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | branch | b.ne | curve25519-dalek-5.1.0/src/backend/serial/u64/field.rs | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow2k
 1 | branch | b.ne | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | branch | b.ne | library/core/src/iter/range.rs | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
@@ -557,10 +615,12 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | call | core::fmt::write | - | <lxmf_vanity::search::SearchError as alloc::string::SpecToString>::spec_to_string
 1 | call | core::panicking::panic_bounds_check | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
+1 | call | core::panicking::panic_bounds_check | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | call | getauxval | - | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
 1 | call | getauxval | - | sha2::sha256::compress256
 1 | call | lxmf_vanity::goquote::quote_into | - | lxmf_vanity::sidecar::write_public_identity_info
 1 | call | lxmf_vanity::sidecar::write_public_identity_info | - | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | call | memset | - | <lxmf_vanity_core::generator::CandidateGenerator>::wipe
 1 | call | sha2::sha256::aarch64_sha2::compress | - | sha2::sha256::compress256
 1 | call | sha2::sha512::aarch64_sha3::compress | - | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
 1 | call | subtle::black_box::<u8> | - | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
@@ -574,8 +634,8 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | loop | b.hi | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | b.hi | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::run::run
 1 | loop | b.hi | library/core/src/intrinsics/mod.rs | lxmf_vanity::run::run
+1 | loop | b.hs | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | b.lo | cli/src/jsonw.rs | lxmf_vanity::jsonw::push_string
-1 | loop | b.lo | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | b.ls | library/core/src/ops/range.rs | lxmf_vanity::run::run
 1 | loop | b.ls | library/core/src/slice/index.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | b.ne | cli/src/jsonw.rs | lxmf_vanity::jsonw::push_string
@@ -585,11 +645,13 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | loop | cbnz | cli/src/jsonw.rs | lxmf_vanity::jsonw::push_string
 1 | loop | cbnz | library/alloc/src/boxed.rs | lxmf_vanity::run::run
 1 | loop | cbnz | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | loop | cbnz | library/core/src/num/uint_macros.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | cbz | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | cbz | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 1 | loop | cbz | library/core/src/time.rs | lxmf_vanity::run::run
 1 | loop | tbnz | library/std/src/sync/once_lock.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | tbz | cli/src/output/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
+1 | loop | tbz | library/core/src/option.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 10 | branch | b.eq | library/alloc/src/vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 10 | branch | b.ls | cli/src/encode.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 10 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501
@@ -609,6 +671,7 @@ source file | function`. Change a block only after reviewing the difference (see
 2 | call | <lxmf_vanity_core::generator::CandidateGenerator>::wipe | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | lxmf_vanity::startup_checks
+2 | call | memcpy | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | call | memset | - | <lxmf_vanity::output::OutputTarget>::save_identity
 2 | call | subtle::black_box::<u8> | - | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
 2 | indexed | ldrb | curve25519-dalek-5.1.0/src/edwards.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
@@ -622,7 +685,6 @@ source file | function`. Change a block only after reviewing the difference (see
 2 | loop | b.ne | library/std/src/sync/once_lock.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | loop | cbnz | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 2 | loop | cbnz | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::run::run
-2 | loop | tbz | library/core/src/option.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 21 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 3 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <&curve25519_dalek::edwards::EdwardsPoint as core::ops::arith::Add<&curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::add
 3 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half

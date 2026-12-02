@@ -13,6 +13,11 @@
 //! Independent mode is a segment length of 1, so every candidate takes 64
 //! bytes. The bytes drawn for a candidate are exactly Go's.
 //!
+//! A caller that knows how many more candidates it will ask for may let the
+//! generator read their seeds in one call ([`CandidateGenerator::next_of`]).
+//! Which bytes a candidate gets does not change: the read never passes the end
+//! of the segment, and the seeds are used in stream order.
+//!
 //! The generator owns one identity slot, one input buffer and one seed
 //! buffer, so a candidate allocates nothing. Everything secret is wiped on
 //! error and on drop.
@@ -36,6 +41,10 @@ use crate::identity::{CandidateInput, Identity};
 
 /// Go's `defaultSegmentLength` (`1 << 16`).
 pub const DEFAULT_SEGMENT_LENGTH: u32 = 1 << 16;
+
+/// Most seeds one read draws ahead of use (2 KiB). It bounds how many unused
+/// seeds are in memory, and so how long a seed waits for its candidate.
+pub const SEED_BATCH: usize = 64;
 
 /// How candidates share entropy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,8 +112,11 @@ pub struct CandidateGenerator {
     left: u32,
     /// Receives the 64 bytes of a segment start; wiped right after use.
     input: CandidateInput,
-    /// Receives the 32 bytes of a later candidate; wiped right after use.
-    seed: [u8; 32],
+    /// Receive the 32 bytes of later candidates. `seeds[used..filled]` are
+    /// still waiting; each is wiped right after use, the rest are zero.
+    seeds: [[u8; 32]; SEED_BATCH],
+    used: usize,
+    filled: usize,
     /// The current candidate. Before the first one, and after a wipe, it is
     /// the identity of an all-zero input, which holds no secret.
     slot: Identity,
@@ -117,7 +129,9 @@ impl CandidateGenerator {
             segment_length: mode.segment_length()?,
             left: 0,
             input: CandidateInput::zeroed(),
-            seed: [0; 32],
+            seeds: [[0; 32]; SEED_BATCH],
+            used: 0,
+            filled: 0,
             slot: Self::blank(),
         })
     }
@@ -133,6 +147,19 @@ impl CandidateGenerator {
     /// generator forgets its segment (the next call draws 64 fresh bytes) and
     /// the error is returned. Nothing is counted as a candidate.
     pub fn next(&mut self, source: &dyn EntropySource) -> Result<&Identity, GenerateError> {
+        self.next_of(source, 1)
+    }
+
+    /// Like [`CandidateGenerator::next`], for a caller that will ask for
+    /// `wanted` candidates, this one included: the seeds of up to
+    /// [`SEED_BATCH`] of them, within the segment, are read in one call. A
+    /// caller that stops sooner only loses the unused seeds, which are wiped
+    /// with the generator.
+    pub fn next_of(
+        &mut self,
+        source: &dyn EntropySource,
+        wanted: u64,
+    ) -> Result<&Identity, GenerateError> {
         match self.left.checked_sub(1) {
             None => {
                 if let Err(error) = source.fill(self.input.as_mut_bytes()) {
@@ -144,13 +171,26 @@ impl CandidateGenerator {
                 self.left = self.segment_length.saturating_sub(1);
             }
             Some(rest) => {
+                if self.used == self.filled {
+                    // Never past this segment: the 64 bytes of the next start
+                    // follow these seeds in the stream.
+                    let count = wanted
+                        .min(u64::from(rest).saturating_add(1))
+                        .clamp(1, SEED_BATCH as u64);
+                    // At most `SEED_BATCH`, so the cast is exact.
+                    let count = count as usize;
+                    if let Err(error) = source.fill(self.seeds[..count].as_flattened_mut()) {
+                        return Err(self.fail(error));
+                    }
+                    self.used = 0;
+                    self.filled = count;
+                }
                 // Go reads the seed straight into the identity; the seed
                 // buffer is the one extra copy, wiped right after.
-                if let Err(error) = source.fill(&mut self.seed) {
-                    return Err(self.fail(error));
-                }
-                self.slot.rederive_signing_half(&self.seed);
-                self.seed.zeroize();
+                let seed = &mut self.seeds[self.used];
+                self.slot.rederive_signing_half(seed);
+                seed.zeroize();
+                self.used = self.used.saturating_add(1);
                 self.left = rest;
             }
         }
@@ -162,7 +202,7 @@ impl CandidateGenerator {
     /// the slot no longer holds the segment's X25519 half.
     #[must_use]
     pub fn take_winner(&mut self) -> Identity {
-        self.left = 0;
+        self.forget_segment();
         core::mem::replace(&mut self.slot, Self::blank())
     }
 
@@ -171,11 +211,19 @@ impl CandidateGenerator {
         GenerateError(error)
     }
 
+    /// The next candidate starts a new segment; seeds read for this one are
+    /// wiped unused.
+    fn forget_segment(&mut self) {
+        self.left = 0;
+        self.used = 0;
+        self.filled = 0;
+        self.seeds.as_flattened_mut().zeroize();
+    }
+
     /// Wipes every buffer and forgets the segment.
     fn wipe(&mut self) {
-        self.left = 0;
+        self.forget_segment();
         self.input.as_mut_bytes().zeroize();
-        self.seed.zeroize();
         // `input` was just zeroed, so this overwrites the slot with the
         // identity of an all-zero input, which holds no secret.
         self.slot.derive_into(&self.input);
@@ -231,6 +279,54 @@ mod tests {
 
     type Generator = CandidateGenerator;
 
+    const NO_SEEDS: [[u8; 32]; SEED_BATCH] = [[0; 32]; SEED_BATCH];
+
+    /// A segmented generator one candidate into its segment, with a batch of
+    /// seeds read and one of them used.
+    fn mid_batch() -> Generator {
+        let mut generator = Generator::new(Mode::Segmented { length: 1000 }).unwrap();
+        let source = Source::new(0x33);
+        assert!(generator.next_of(&source, 100).is_ok());
+        assert!(generator.next_of(&source, 99).is_ok());
+        assert_eq!((generator.used, generator.filled), (1, SEED_BATCH));
+        generator
+    }
+
+    #[test]
+    fn a_used_seed_is_wiped_at_once_and_the_waiting_ones_are_kept() {
+        let generator = mid_batch();
+        assert_eq!(generator.seeds[0], [0; 32]);
+        assert!(generator.seeds[1..].iter().all(|seed| *seed == [0x33; 32]));
+    }
+
+    #[test]
+    fn waiting_seeds_are_wiped_by_a_wipe_and_by_taking_the_winner() {
+        // `Drop` calls `wipe`.
+        let mut generator = mid_batch();
+        generator.wipe();
+        assert_eq!(generator.seeds, NO_SEEDS);
+        assert_eq!((generator.used, generator.filled), (0, 0));
+        let mut generator = mid_batch();
+        let _winner = generator.take_winner();
+        assert_eq!(generator.seeds, NO_SEEDS);
+        assert_eq!((generator.used, generator.filled), (0, 0));
+    }
+
+    #[test]
+    fn a_partial_batch_is_wiped_on_failure() {
+        let mut generator = Generator::new(Mode::Segmented { length: 1000 }).unwrap();
+        let mut source = Source::new(0xee);
+        assert!(generator.next(&source).is_ok());
+        source.partial = SEED_BATCH * 32 - 1;
+        source.fail.store(true, Ordering::Relaxed);
+        assert!(generator.next_of(&source, u64::MAX).is_err());
+        assert_eq!(generator.seeds, NO_SEEDS);
+        assert_eq!(
+            (generator.used, generator.filled, generator.left),
+            (0, 0, 0)
+        );
+    }
+
     #[test]
     fn zero_segment_length_is_rejected_with_gos_text() {
         let error = Generator::new(Mode::Segmented { length: 0 }).err();
@@ -279,7 +375,7 @@ mod tests {
             source.partial = partial;
             source.fail.store(true, Ordering::Relaxed);
             assert!(generator.next(&source).is_err());
-            assert_eq!(generator.seed, [0; 32], "partial {partial}");
+            assert_eq!(generator.seeds, NO_SEEDS, "partial {partial}");
             assert_eq!(generator.left, 0);
             let mut file = [0; 64];
             generator.slot.private_file_bytes(&mut file);
@@ -294,7 +390,7 @@ mod tests {
         for _ in 0..7 {
             assert!(generator.next(&source).is_ok());
             assert_eq!(generator.input.as_bytes(), &[0; 64]);
-            assert_eq!(generator.seed, [0; 32]);
+            assert_eq!(generator.seeds, NO_SEEDS);
         }
     }
 
@@ -311,7 +407,7 @@ mod tests {
         generator.slot.private_file_bytes(&mut file);
         assert_eq!(file, blank_file());
         assert_eq!(generator.input.as_bytes(), &[0; 64]);
-        assert_eq!(generator.seed, [0; 32]);
+        assert_eq!(generator.seeds, NO_SEEDS);
         assert_eq!(generator.left, 0);
     }
 

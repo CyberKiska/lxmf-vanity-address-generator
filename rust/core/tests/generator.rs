@@ -9,7 +9,7 @@
 use std::sync::Mutex;
 
 use lxmf_vanity_core::entropy::{EntropyError, EntropySource};
-use lxmf_vanity_core::generator::{CandidateGenerator, Mode};
+use lxmf_vanity_core::generator::{CandidateGenerator, Mode, SEED_BATCH};
 use lxmf_vanity_core::identity::{CandidateInput, Identity, PublicIdentity};
 use lxmf_vanity_core::matcher::Matcher;
 
@@ -205,6 +205,54 @@ fn segment_length_one_equals_independent_mode() {
         assert_eq!(x, y);
     }
     assert_eq!(a.served(), b.served());
+}
+
+/// Reading ahead must change only the size of the reads: the same candidate
+/// gets the same bytes, and a caller that asks for exactly `wanted` candidates
+/// consumes exactly what it would one seed at a time.
+#[test]
+fn reading_ahead_gives_the_same_candidates_and_consumes_the_same_bytes() {
+    let batch = SEED_BATCH as u64;
+    for segment in [1u32, 2, 3, 63, 64, 65, 66, 200] {
+        for total in [1u64, 2, 63, 64, 65, 66, 130, 401] {
+            let source = Stream::new();
+            let mut generator = segmented(segment);
+            let mut replay = Replay::new(u64::from(segment));
+            for index in 0..total {
+                let got = generator.next_of(&source, total - index).unwrap().public();
+                assert_eq!(
+                    got,
+                    public_of(&replay.input_of(index)),
+                    "segment {segment} total {total} index {index}"
+                );
+            }
+            let starts = total.div_ceil(u64::from(segment));
+            assert_eq!(
+                source.served(),
+                32 * total + 32 * starts,
+                "segment {segment} total {total}"
+            );
+        }
+    }
+    // An unbounded caller reads whole batches, but never past the segment:
+    // (candidates asked for, bytes consumed by then).
+    let source = Stream::new();
+    let mut generator = segmented(200);
+    let mut candidates = 0u64;
+    for (upto, bytes) in [
+        (1u64, 64),
+        (2, 64 + 32 * batch),
+        (1 + batch, 64 + 32 * batch),
+        (2 + batch, 64 + 32 * 2 * batch),
+        (200, 64 + 32 * 199),
+        (201, 64 + 32 * 199 + 64),
+    ] {
+        while candidates < upto {
+            assert!(generator.next_of(&source, u64::MAX).is_ok());
+            candidates += 1;
+        }
+        assert_eq!(source.served(), bytes, "after {upto}");
+    }
 }
 
 // Go: TestSearcherPropagatesRandomSourceFailure
