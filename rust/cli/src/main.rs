@@ -1,9 +1,7 @@
 //! Command-line interface of lxmf-vanity.
 //!
-//! This build implements `--inspect`, `--help`, `--version` and the modes that write no file
-//! (`--dry-run`, `--benchmark`, and a search that ends at its limit); a search that would save
-//! stops with an error until the save path exists. The startup order is Go's (`main` and
-//! `runWithDependencies`), with the FIPS policy of decision R-4 inserted where Go's self-test fails:
+//! The startup order is Go's (`main` and `runWithDependencies`), with the FIPS policy of decision
+//! R-4 inserted where Go's self-test fails:
 //!
 //! 1. an unknown `GODEBUG` `fips140` value: exit 2;
 //! 2. argument parsing: help, parse and validation errors;
@@ -20,6 +18,7 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use lxmf_vanity_core::selftest::self_test;
 
@@ -33,13 +32,6 @@ use crate::target_path::{go_error_text, path_bytes};
 
 mod args;
 mod console;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the private-export encodings are for the sidecar (P3-02)"
-    )
-)]
 mod encode;
 mod godebug;
 mod goparse;
@@ -47,42 +39,20 @@ mod goquote;
 mod inspect;
 mod jsonw;
 mod os_entropy;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the save path (P3-02, P3-05) calls the output target"
-    )
-)]
 mod output;
 mod progress;
 mod public_result;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the save path (P3-05) runs the recovery loop")
-)]
 mod recovery;
 mod run;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the save path (P3-05) uses the rest of the engine"
-    )
-)]
 mod search;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the sidecar file is written by the save path (P3-02)"
-    )
-)]
 mod sidecar;
 mod signals;
 mod target_path;
 mod textfmt;
 mod version;
+
+/// Writes the final result: the JSON one when it is `Some`, else the text (see [`deliver`]).
+type Deliver<'a> = dyn Fn(Option<&PublicResult>, &[u8]) -> io::Result<()> + 'a;
 
 /// The inspection warning for an X25519 half that was not clamped (Go: `runWithDependencies`).
 const UNMASKED_WARNING: &[u8] =
@@ -162,7 +132,10 @@ fn start(args: &[OsString]) -> u8 {
                 &fips,
                 config.json,
                 config.generator.as_bytes(),
-                |console, public| run::run(console, public, &config, &stop, &signals),
+                |console, public| {
+                    let deps = run::Dependencies::production();
+                    run::run(console, public, &config, &stop, &signals, &deps)
+                },
             );
             // After the console, as in Go (`defer signals.close()` is registered first).
             signals.close();
@@ -209,7 +182,14 @@ fn with_console(
     };
     let mut public = PublicResult::new(generator);
     let code = match startup_checks(fips) {
-        Err(message) => fail(&console, json, &mut public, message.as_bytes()),
+        Err(message) => fail(
+            &console,
+            json,
+            &mut public,
+            message.as_bytes(),
+            CLOSE_TIMEOUT,
+            &deliver,
+        ),
         Ok(()) => body(&console, &mut public),
     };
     console.close(CLOSE_TIMEOUT);
@@ -224,14 +204,21 @@ fn startup_checks(fips: &FipsSetting) -> Result<(), String> {
 
 /// Port of the `fail` closure: `Error: <message>` through the console; with `--json` the public
 /// result follows, with `error` set, once the console is closed. Always exit status 1.
-fn fail(console: &Console, json: bool, public: &mut PublicResult, message: &[u8]) -> u8 {
+fn fail(
+    console: &Console,
+    json: bool,
+    public: &mut PublicResult,
+    message: &[u8],
+    timeout: Duration,
+    deliver: &Deliver,
+) -> u8 {
     let mut line = b"Error: ".to_vec();
     line.extend_from_slice(message);
     line.push(b'\n');
     console.status(line);
     if json {
         public.error = message.to_vec();
-        console.close(CLOSE_TIMEOUT);
+        console.close(timeout);
         // Nothing more can be done if this write fails; the status is 1 either way.
         let _ = deliver(Some(public), b"");
     }
@@ -247,7 +234,10 @@ fn inspect_command(
 ) -> u8 {
     let found = match inspect::inspect_identity(path) {
         Ok(found) => found,
-        Err(error) => return fail(console, json, public, &error.message()),
+        Err(error) => {
+            let message = error.message();
+            return fail(console, json, public, &message, CLOSE_TIMEOUT, &deliver);
+        }
     };
     let mut text = Vec::new();
     sidecar::write_public_identity_info(&mut text, &found.public, &path_bytes(&found.name));

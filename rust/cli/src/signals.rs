@@ -40,10 +40,6 @@ const IDLE: Duration = Duration::from_secs(3600);
 pub(crate) enum Phase {
     Search,
     Save,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the save path (P3-05) enters recovery")
-    )]
     Recovery,
 }
 

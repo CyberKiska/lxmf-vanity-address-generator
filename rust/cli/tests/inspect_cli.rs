@@ -509,19 +509,41 @@ fn diagnostics_go_to_stderr_and_stdout_stays_empty_even_with_json() {
 }
 
 #[test]
-fn a_mode_that_is_not_implemented_yet_fails_through_the_normal_error_path() {
-    // Dry-run and benchmark are implemented and tested in `modes_cli.rs`; saving is not yet.
-    let args = vec!["--prefix", "a"];
-    let message = "this build does not implement search yet";
+fn a_save_refused_at_preflight_fails_through_the_normal_error_path() {
+    let dir = TempDir::new("preflight");
+    let path = dir.path("taken");
+    std::fs::write(&path, b"").expect("write");
+    let path = path.to_str().expect("UTF-8");
+    let args = vec![
+        "--prefix",
+        "a",
+        "--out",
+        path,
+        #[cfg(windows)]
+        "--allow-inherited-windows-acl",
+    ];
     let out = run(&args);
     assert_eq!(code(&out), 1, "{args:?}");
     assert_eq!(text(&out.stdout), "", "{args:?}");
-    assert_eq!(text(&out.stderr), format!("Error: {message}\n"), "{args:?}");
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.starts_with("Error: ")
+            && stderr.ends_with(" already exists; refusing to overwrite\n"),
+        "{stderr}"
+    );
     let mut json_args = args.clone();
     json_args.push("--json");
     let out = run(&json_args);
     assert_eq!(code(&out), 1);
-    assert_eq!(text(&out.stdout), failed_json(message));
+    let json = text(&out.stdout);
+    assert!(
+        json.starts_with("{\"status\":\"failed\",\"verified_files\":[]"),
+        "{json}"
+    );
+    assert!(
+        json.contains(" already exists; refusing to overwrite\"}"),
+        "{json}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------

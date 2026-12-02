@@ -29,7 +29,7 @@ use crate::os_entropy::OsEntropy;
 use crate::target_path::{self, TargetError, io_error_text, path_bytes};
 
 #[cfg(test)]
-mod fault;
+pub(crate) mod fault;
 mod ops;
 mod persist;
 mod policy;
@@ -37,6 +37,10 @@ mod preflight;
 mod save;
 
 pub(crate) use ops::{DirOps, DirSyncFailure, FileOps, RealDir, join_path};
+pub(crate) use policy::{
+    validate_platform_output_security, weak_output_allowed, windows_acknowledged,
+};
+pub(crate) use preflight::targets_overlap;
 pub(crate) use save::SaveResult;
 
 /// Go's `identityPrivateKeySize`.
@@ -183,6 +187,10 @@ pub(crate) fn append_unique<T: PartialEq>(values: &mut Vec<T>, value: T) {
 pub(crate) struct OutputTarget {
     pub(crate) root: Box<dyn DirOps>,
     /// The cleaned absolute path of the file.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "as in Go, only tests read it back")
+    )]
     pub(crate) path: PathBuf,
     pub(crate) name: OsString,
     /// Set when the filesystem cannot hard-link: publication then writes the final name directly.
