@@ -277,11 +277,13 @@ fn a_timeout_is_limited_with_the_context_deadline_text() {
 
 #[test]
 fn a_character_device_on_stderr_does_not_change_the_result() {
-    // Stderr on /dev/null takes the one-second, carriage-return path of the progress thread.
+    // Stderr on the null device takes the one-second, carriage-return path of the progress
+    // thread: `/dev/null` on Unix and `NUL` on Windows are both character devices.
+    let device = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let null = std::fs::File::options()
         .write(true)
-        .open("/dev/null")
-        .expect("open /dev/null");
+        .open(device)
+        .expect("open the null device");
     let out = run(
         &["--dry-run", "--prefix", "ab", "--workers", "1"],
         Stdio::from(null),
