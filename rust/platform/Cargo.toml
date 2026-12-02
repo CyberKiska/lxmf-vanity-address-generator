@@ -29,9 +29,6 @@ windows-sys = { workspace = true, features = [
 unsafe_code = "deny"
 unused_must_use = "deny"
 
-[lints.cargo]
-unused_dependencies = "allow"
-
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"

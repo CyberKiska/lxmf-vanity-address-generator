@@ -83,13 +83,6 @@ pub(crate) fn file_protection(meta: &FileMeta) -> Result<(), OutputError> {
 
 /// Port of `validatePlatformOutputSecurity` (config.go). Go reports this before it opens any
 /// output, so a refused run has created nothing. `acknowledged` is [`windows_acknowledged`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the save path (P3-05) calls it before opening the output"
-    )
-)]
 pub(crate) fn validate_platform_output_security(
     target: TargetOs,
     writes_output: bool,
@@ -111,13 +104,6 @@ pub(crate) fn validate_platform_output_security(
 
 /// The argument Go passes to `validatePlatformOutputSecurity`:
 /// `GOOS == "windows" && (allowInheritedWinACL || allowWeakOutput)`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the save path (P3-05) calls it before opening the output"
-    )
-)]
 pub(crate) fn windows_acknowledged(target: TargetOs, inherited: bool, weak: bool) -> bool {
     target == TargetOs::Windows && (inherited || weak)
 }
@@ -125,13 +111,6 @@ pub(crate) fn windows_acknowledged(target: TargetOs, inherited: bool, weak: bool
 /// Go's `output.allowWeak`: `allowWeakOutput || (GOOS == "windows" && allowInheritedWinACL)`.
 /// On Windows the inherited-ACL flag therefore also turns the two protection refusals into
 /// notices.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the save path (P3-05) sets `allow_weak` on each target"
-    )
-)]
 pub(crate) fn weak_output_allowed(target: TargetOs, inherited: bool, weak: bool) -> bool {
     weak || (target == TargetOs::Windows && inherited)
 }

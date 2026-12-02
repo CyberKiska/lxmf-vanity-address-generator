@@ -554,10 +554,6 @@ impl Generator {
 }
 
 /// Validated settings of a search, benchmark or dry run.
-#[expect(
-    dead_code,
-    reason = "the save path (P3-05) reads the fields this build does not"
-)]
 pub(crate) struct RunConfig {
     /// Lowercase ASCII hex, at most 32 bytes, validated.
     pub prefix: Vec<u8>,

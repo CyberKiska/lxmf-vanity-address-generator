@@ -276,19 +276,6 @@ fn a_timeout_is_limited_with_the_context_deadline_text() {
 }
 
 #[test]
-fn a_search_that_would_save_still_stops_as_not_implemented() {
-    let (code, stdout, stderr) = output(&["--prefix", "a", "--json"]);
-    assert_eq!(code, 1);
-    assert_eq!(field(&stdout, "status"), "\"failed\"");
-    assert!(
-        stderr.starts_with("Error: this build does not implement"),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("search started"));
-}
-
-#[cfg(unix)]
-#[test]
 fn a_character_device_on_stderr_does_not_change_the_result() {
     // Stderr on /dev/null takes the one-second, carriage-return path of the progress thread.
     let null = std::fs::File::options()
