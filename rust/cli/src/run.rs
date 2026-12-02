@@ -467,3 +467,603 @@ fn finish(
     };
     Finished { code, text }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::io::{self, Write};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+
+    use lxmf_vanity_core::entropy::EntropyError;
+    use lxmf_vanity_platform::{ProcessSignal, SignalSink, signal_channel};
+
+    use super::*;
+    use crate::args::{self, Config, Parsed};
+    use crate::output::fault::{FaultRule, TempDir, faulty};
+    use crate::public_result::write_result;
+
+    const ADDRESS: &str = "fae321c442e3c9bdcd7a3e79d850e03c";
+
+    /// Go's `goldenRandomInput`, a public test vector: the golden identity with the bits that
+    /// masking must clear put back.
+    fn golden_input() -> [u8; 64] {
+        let mut raw: [u8; 64] = core::array::from_fn(|i| i as u8);
+        raw[0] |= 0x07;
+        raw[31] |= 0x80;
+        raw
+    }
+
+    /// What a saved golden identity holds (Go: `goldenX25519Private+goldenEd25519Seed`).
+    fn golden_file() -> [u8; 64] {
+        let mut file: [u8; 64] = core::array::from_fn(|i| i as u8);
+        file[31] |= 0x40;
+        file
+    }
+
+    /// An entropy source that serves the golden input, after running `before`.
+    struct Golden<F>(F);
+
+    impl<F: Fn() + Sync> EntropySource for Golden<F> {
+        fn fill(&self, buf: &mut [u8]) -> Result<(), EntropyError> {
+            (self.0)();
+            for (to, from) in buf.iter_mut().zip(golden_input().iter().cycle()) {
+                *to = *from;
+            }
+            Ok(())
+        }
+    }
+
+    struct Broken;
+
+    impl EntropySource for Broken {
+        fn fill(&self, _: &mut [u8]) -> Result<(), EntropyError> {
+            Err(EntropyError::new("no randomness here"))
+        }
+    }
+
+    /// Stderr kept in memory; on the first recovery line it sends `on_recovery`.
+    #[derive(Clone, Default)]
+    struct Stderr {
+        text: Arc<Mutex<Vec<u8>>>,
+        on_recovery: Option<(SignalSink, Vec<ProcessSignal>)>,
+    }
+
+    impl Write for Stderr {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.text.lock().expect("lock").extend_from_slice(buf);
+            if buf.starts_with(b"Save recovery:")
+                && let Some((sink, signals)) = self.on_recovery.take()
+            {
+                for signal in signals {
+                    sink.push(signal);
+                }
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn config(args: &[&str], out: Option<&Path>) -> RunConfig {
+        let mut args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        if let Some(out) = out {
+            args.extend([OsString::from("--out"), out.into()]);
+        }
+        let Ok(Parsed::Raw(raw)) = args::parse(&args, 1) else {
+            panic!("arguments do not parse");
+        };
+        let Ok(Config::Run(mut config)) = args::validate(raw, TargetOs::host()) else {
+            panic!("arguments do not validate");
+        };
+        // The acknowledgement is a usage error elsewhere; set it directly, as Go's tests do.
+        config.allow_inherited_windows_acl = cfg!(windows);
+        config
+    }
+
+    struct Ran {
+        code: u8,
+        stdout: String,
+        stderr: String,
+    }
+
+    /// One run with the given sources. `stderr.on_recovery` gets the run's own signal sink.
+    fn run_with(
+        config: &RunConfig,
+        entropy: &dyn EntropySource,
+        open_target: &dyn Fn(&OsStr) -> Result<OutputTarget, TargetError>,
+        interrupts_in_recovery: usize,
+    ) -> Ran {
+        let (sink, stream) = signal_channel();
+        let stop = Arc::new(StopSignal::new());
+        let signals = SignalOwner::start(stream, Arc::clone(&stop)).expect("owner starts");
+        let stderr = Stderr {
+            on_recovery: Some((sink, vec![ProcessSignal::Interrupt; interrupts_in_recovery])),
+            ..Stderr::default()
+        };
+        let console = Console::new(stderr.clone()).expect("console starts");
+        let stdout = RefCell::new(Vec::new());
+        let deliver = |result: Option<&PublicResult>, text: &[u8]| {
+            write_result(&mut *stdout.borrow_mut(), result, text)
+        };
+        let deps = Dependencies {
+            entropy,
+            open_target,
+            console_timeout: Duration::from_secs(10),
+            deliver: &deliver,
+        };
+        let mut public = PublicResult::new(config.generator.as_bytes());
+        let code = run(&console, &mut public, config, &stop, &signals, &deps);
+        let stderr = stderr.text.lock().expect("lock").clone();
+        let stdout = stdout.borrow().clone();
+        Ran {
+            code,
+            stdout: String::from_utf8(stdout).expect("utf-8 stdout"),
+            stderr: String::from_utf8(stderr).expect("utf-8 stderr"),
+        }
+    }
+
+    fn run_golden(config: &RunConfig, before: impl Fn() + Sync) -> Ran {
+        run_with(config, &Golden(before), &open_output_target, 0)
+    }
+
+    fn assert_no_private_bytes(ran: &Ran) {
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let file = golden_file();
+        for half in [&file[..32], &file[32..]] {
+            let half = hex(half);
+            assert!(!ran.stdout.contains(&half), "private half on stdout");
+            assert!(!ran.stderr.contains(&half), "private half on stderr");
+        }
+    }
+
+    #[cfg(unix)]
+    fn chmod(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    // Go: TestRunSavesAndReturnsWithBlockedStderr
+    #[test]
+    fn a_blocked_stderr_delays_neither_the_save_nor_the_exit() {
+        struct Blocked(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Write for Blocked {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let _ = self.0.send(());
+                let _ = self.1.recv();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = TempDir::new("run-blocked");
+        let out = dir.path().join("saved");
+        let config = config(&["--prefix", ADDRESS, "--workers", "1"], Some(&out));
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        let entered = Mutex::new(entered);
+        let blocked = AtomicBool::new(false);
+        let entropy = Golden(|| {
+            // The search starts only once the writer is stuck.
+            if !blocked.swap(true, Ordering::Relaxed) {
+                entered
+                    .lock()
+                    .expect("lock")
+                    .recv()
+                    .expect("writer entered");
+            }
+        });
+        let (_sink, stream) = signal_channel();
+        let stop = Arc::new(StopSignal::new());
+        let signals = SignalOwner::start(stream, Arc::clone(&stop)).expect("owner starts");
+        let console = Console::new(Blocked(entered_tx, held)).expect("console starts");
+        let stdout = RefCell::new(Vec::new());
+        let deliver = |result: Option<&PublicResult>, text: &[u8]| {
+            write_result(&mut *stdout.borrow_mut(), result, text)
+        };
+        let deps = Dependencies {
+            entropy: &entropy,
+            open_target: &open_output_target,
+            console_timeout: Duration::from_millis(1),
+            deliver: &deliver,
+        };
+        let mut public = PublicResult::new(b"segmented");
+        let start = Instant::now();
+        let code = run(&console, &mut public, &config, &stop, &signals, &deps);
+        assert!(start.elapsed() < Duration::from_secs(30));
+        drop(release);
+        assert_eq!(code, 0);
+        assert!(std::fs::read(&out).expect("identity") == golden_file());
+        let stdout = String::from_utf8(stdout.into_inner()).expect("utf-8");
+        assert!(stdout.starts_with(&format!("Found matching address: {ADDRESS}\n")));
+        assert!(stdout.contains("\n  Saved and verified: "), "{stdout}");
+    }
+
+    // Go: TestResultDeliveryFailurePreservesSavedIdentity
+    #[test]
+    fn a_result_that_cannot_be_delivered_exits_3_after_a_save_and_1_otherwise() {
+        let dir = TempDir::new("run-delivery");
+        let out = dir.path().join("saved");
+        for (args, out, want) in [
+            (vec!["--prefix", ADDRESS], Some(out.as_path()), 3),
+            (vec!["--prefix", ADDRESS, "--dry-run"], None, 1),
+        ] {
+            let mut config = config(&args, out);
+            config.workers = 1;
+            let (_sink, stream) = signal_channel();
+            let stop = Arc::new(StopSignal::new());
+            let signals = SignalOwner::start(stream, Arc::clone(&stop)).expect("owner starts");
+            let console = Console::new(io::sink()).expect("console starts");
+            let deps = Dependencies {
+                entropy: &Golden(|| ()),
+                open_target: &open_output_target,
+                console_timeout: Duration::from_secs(10),
+                deliver: &|_, _| Err(io::ErrorKind::BrokenPipe.into()),
+            };
+            let mut public = PublicResult::new(b"segmented");
+            assert_eq!(
+                run(&console, &mut public, &config, &stop, &signals, &deps),
+                want
+            );
+        }
+        assert!(std::fs::read(&out).expect("identity") == golden_file());
+    }
+
+    // Go: TestJSONPublicResultModes
+    #[test]
+    fn every_mode_writes_one_public_json_object_with_its_status() {
+        let dir = TempDir::new("run-json");
+        for (mode, args, want_code) in [
+            ("saved", vec!["--prefix", ADDRESS], 0),
+            ("dry-run", vec!["--prefix", ADDRESS, "--dry-run"], 0),
+            (
+                "limited",
+                vec![
+                    "--prefix",
+                    "0",
+                    "--dry-run",
+                    "--max-attempts",
+                    "1",
+                    "--generator",
+                    "independent",
+                ],
+                4,
+            ),
+            ("benchmark", vec!["--benchmark", "1ms"], 0),
+            ("failed", vec!["--prefix", ADDRESS, "--dry-run"], 1),
+        ] {
+            let out = dir.path().join(mode);
+            let mut args = args.clone();
+            args.extend(["--json", "--workers", "1"]);
+            if mode == "saved" {
+                args.push("--include-private-exports");
+            }
+            let config = config(&args, (mode == "saved").then_some(out.as_path()));
+            let ran = match mode {
+                "failed" => run_with(&config, &Broken, &open_output_target, 0),
+                _ => run_golden(&config, || ()),
+            };
+            assert_eq!(ran.code, want_code, "{mode}: {}", ran.stdout);
+            assert!(
+                ran.stdout.starts_with(&format!("{{\"status\":\"{mode}\",")),
+                "{mode}: {}",
+                ran.stdout
+            );
+            assert_eq!(ran.stdout.matches('\n').count(), 1, "{mode}");
+            assert_no_private_bytes(&ran);
+            assert_eq!(
+                ran.stdout.contains(&format!("\"address\":\"{ADDRESS}\"")),
+                matches!(mode, "saved" | "dry-run"),
+                "{mode}"
+            );
+        }
+    }
+
+    /// A target with the rules `rules` adds for the calls of `op` made after its preflight,
+    /// counted from 1. `run` preflights it again, so the count is taken on a first preflight.
+    fn faults_after_preflight(
+        op: &'static str,
+        rules: impl Fn(usize) -> Vec<FaultRule>,
+    ) -> impl Fn(&OsStr) -> Result<OutputTarget, TargetError> {
+        move |path| {
+            let (mut target, faults) = faulty(Path::new(path));
+            target.preflight().expect("preflight");
+            let per_preflight = faults.calls(op);
+            for rule in rules(2 * per_preflight) {
+                faults.rule(rule);
+            }
+            Ok(target)
+        }
+    }
+
+    // Go: TestJSONExplicitDiscardReportsUnverifiedFiles
+    #[test]
+    fn two_interrupts_in_recovery_abandon_and_report_the_unverified_files() {
+        let dir = TempDir::new("run-discard");
+        let out = dir.path().join("saved");
+        let config = config(
+            &[
+                "--json",
+                "--prefix",
+                ADDRESS,
+                "--workers",
+                "1",
+                "--save-retry-timeout",
+                "30s",
+            ],
+            Some(&out),
+        );
+        // Every file sync after the preflight fails: the full file is kept, never verified.
+        let open = faults_after_preflight("sync", |done| {
+            (done + 1..done + 40)
+                .map(|nth| {
+                    FaultRule::new(
+                        "sync",
+                        nth,
+                        crate::output::OutputError::msg("injected sync"),
+                    )
+                })
+                .collect()
+        });
+        let ran = run_with(&config, &Golden(|| ()), &open, 2);
+        assert_eq!(ran.code, 130, "{}", ran.stdout);
+        assert!(ran.stdout.starts_with("{\"status\":\"cancelled\","));
+        assert!(
+            ran.stdout
+                .contains("\"verified_files\":[],\"unverified_files\":[\"")
+        );
+        assert!(ran.stdout.contains("injected sync"), "{}", ran.stdout);
+        assert!(ran.stdout.contains(
+            "\"error\":\"in-memory winner explicitly abandoned; retained files are not claimed erased\"}"
+        ));
+        let retained: Vec<_> = dir.entries();
+        assert_eq!(retained.len(), 1, "{retained:?}");
+        assert!(ran.stdout.contains(&retained[0]));
+        assert_eq!(
+            std::fs::metadata(dir.path().join(&retained[0]))
+                .expect("retained file")
+                .len(),
+            64
+        );
+        assert_no_private_bytes(&ran);
+    }
+
+    // `--save-retry-timeout` also stops file operations that are about to start (Go: the `enter`
+    // closure sets `recoveryDeadline` on both targets).
+    #[test]
+    fn the_recovery_deadline_stops_file_operations_of_a_running_attempt() {
+        let dir = TempDir::new("run-deadline");
+        let out = dir.path().join("saved");
+        let config = config(
+            &[
+                "--prefix",
+                ADDRESS,
+                "--workers",
+                "1",
+                "--save-retry-timeout",
+                "2s",
+            ],
+            Some(&out),
+        );
+        // The first attempt cannot create its file. The second starts after 1 s, inside the
+        // deadline, and its create returns after the deadline has passed.
+        let open = faults_after_preflight("open", |done| {
+            vec![
+                FaultRule::new(
+                    "open",
+                    done + 1,
+                    crate::output::OutputError::msg("injected open"),
+                ),
+                FaultRule::silent("open", done + 2).delayed(Duration::from_millis(1500)),
+            ]
+        });
+        let ran = run_with(&config, &Golden(|| ()), &open, 0);
+        assert_eq!(ran.code, 1, "{}", ran.stdout);
+        assert!(
+            ran.stdout
+                .contains("save recovery deadline reached between file operations"),
+            "{}",
+            ran.stdout
+        );
+        assert!(ran.stdout.ends_with(
+            "  Identity not verified saved: save recovery deadline reached; retained files are not claimed erased\n"
+        ), "{}", ran.stdout);
+        assert!(!out.exists());
+        assert_no_private_bytes(&ran);
+    }
+
+    // Go: TestJSONIncludesPreflightAndSaveProtectionNotices
+    #[cfg(unix)]
+    #[test]
+    fn notices_from_the_preflight_and_from_the_save_both_reach_the_result() {
+        let dir = TempDir::new("run-notices");
+        std::fs::create_dir(dir.path().join(".git")).expect("mkdir");
+        let out = dir.path().join("saved");
+        let config = config(
+            &[
+                "--json",
+                "--prefix",
+                ADDRESS,
+                "--workers",
+                "1",
+                "--allow-weak-output-protection",
+            ],
+            Some(&out),
+        );
+        // The directory becomes weak after the preflight, during the search.
+        let ran = run_golden(&config, || chmod(dir.path(), 0o770));
+        chmod(dir.path(), 0o700);
+        assert_eq!(ran.code, 0, "{}", ran.stdout);
+        assert!(ran.stdout.starts_with("{\"status\":\"saved\","));
+        let late = "Weak output protection explicitly accepted: ";
+        assert!(ran.stdout.contains("Output directory is a Git checkout"));
+        assert!(ran.stdout.contains(late), "{}", ran.stdout);
+        assert!(
+            ran.stderr
+                .contains("Notice: Output directory is a Git checkout")
+        );
+        assert!(!ran.stderr.contains(late), "found only after the preflight");
+    }
+
+    // Go: TestRunReportsVerifiedIdentityInMovedDirectory
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_moved_during_the_search_gets_the_identity_and_the_replacement_nothing() {
+        let parent = TempDir::new("run-moved");
+        let (opened, moved) = (parent.path().join("opened"), parent.path().join("moved"));
+        std::fs::create_dir(&opened).expect("mkdir");
+        chmod(&opened, 0o700);
+        let config = config(
+            &["--json", "--prefix", ADDRESS, "--workers", "1"],
+            Some(&opened.join("saved")),
+        );
+        let done = AtomicBool::new(false);
+        let ran = run_golden(&config, || {
+            if !done.swap(true, Ordering::Relaxed) {
+                std::fs::rename(&opened, &moved).expect("rename");
+                std::fs::create_dir(&opened).expect("mkdir");
+            }
+        });
+        assert_eq!(ran.code, 3, "{}", ran.stdout);
+        assert!(ran.stdout.starts_with("{\"status\":\"partial\","));
+        assert!(ran.stdout.contains(ADDRESS));
+        assert!(
+            ran.stdout.contains("originally opened directory"),
+            "{}",
+            ran.stdout
+        );
+        assert!(std::fs::read(moved.join("saved")).expect("identity") == golden_file());
+        assert_eq!(std::fs::read_dir(&opened).expect("list").count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_primary_that_stops_working_saves_at_the_fallback_as_partial() {
+        let (primary, fallback) = (TempDir::new("run-primary"), TempDir::new("run-fallback"));
+        let mut config = config(
+            &["--json", "--prefix", ADDRESS, "--workers", "1"],
+            Some(&primary.path().join("saved")),
+        );
+        config.fallback_out = Some(fallback.path().join("other").into());
+        let ran = run_golden(&config, || chmod(primary.path(), 0o500));
+        chmod(primary.path(), 0o700);
+        assert_eq!(ran.code, 3, "{}", ran.stdout);
+        assert!(ran.stdout.starts_with("{\"status\":\"partial\","));
+        assert!(
+            ran.stdout
+                .contains("saved at the preflighted fallback target")
+        );
+        assert!(std::fs::read(fallback.path().join("other")).expect("identity") == golden_file());
+        assert!(primary.entries().is_empty());
+        assert!(!ran.stderr.contains("Save recovery:"), "{}", ran.stderr);
+    }
+
+    /// A target whose file syncs all fail, so a written file is kept but never verified.
+    fn unsyncable(path: &Path) -> OutputTarget {
+        let (target, faults) = faulty(path);
+        faults.rule(FaultRule::new(
+            "sync",
+            0,
+            crate::output::OutputError::msg("injected sync"),
+        ));
+        target
+    }
+
+    // Go: the two merges of the `round` closure.
+    #[test]
+    fn a_save_round_reports_the_files_left_behind_on_either_target() {
+        let dir = TempDir::new("run-round");
+        let identity = {
+            let mut input = lxmf_vanity_core::identity::CandidateInput::zeroed();
+            input.as_mut_bytes().copy_from_slice(&golden_input());
+            Identity::derive(&input)
+        };
+        let matcher = Matcher::new(ADDRESS.as_bytes(), b"").expect("pattern");
+        let path = |name: &str| dir.path().join(name);
+        let ends = |list: &[PathBuf], name: &str| {
+            list.iter().any(|p| {
+                p.file_name()
+                    .is_some_and(|f| f.to_string_lossy().starts_with(name))
+            })
+        };
+
+        // The primary fails and keeps a file; the fallback saves.
+        let mut targets = Targets {
+            primary: unsyncable(&path("first")),
+            fallback: Some(crate::output::fault::test_output(&path("second"))),
+        };
+        let result = targets.save_round(&identity, &matcher, false);
+        assert_eq!(result.verified, [path("second")]);
+        assert!(ends(&result.unverified, "first"), "{:?}", result.unverified);
+        let deviations = result.deviations.join(&b'\n');
+        let deviations = String::from_utf8_lossy(&deviations);
+        assert!(deviations.contains("injected sync"), "{deviations}");
+        assert!(deviations.ends_with("saved at the preflighted fallback target"));
+
+        // The primary saves while the fallback still holds a file from an earlier round.
+        let mut fallback = unsyncable(&path("fourth"));
+        assert!(!fallback.save_identity(&identity, &matcher, false).saved());
+        let mut targets = Targets {
+            primary: crate::output::fault::test_output(&path("third")),
+            fallback: Some(fallback),
+        };
+        let result = targets.save_round(&identity, &matcher, false);
+        assert_eq!(result.verified, [path("third")]);
+        assert!(
+            ends(&result.unverified, "fourth"),
+            "{:?}",
+            result.unverified
+        );
+        assert!(!path("fourth.txt").exists());
+    }
+
+    // Go: a completed winner beats a worker error, which becomes a deviation.
+    #[test]
+    fn a_worker_error_next_to_a_saved_winner_makes_the_run_partial() {
+        /// The first read waits until a second one has failed, then serves the golden input.
+        struct OneFails(AtomicBool, AtomicBool);
+        impl EntropySource for OneFails {
+            fn fill(&self, buf: &mut [u8]) -> Result<(), EntropyError> {
+                if self.0.swap(true, Ordering::SeqCst) {
+                    self.1.store(true, Ordering::SeqCst);
+                    return Err(EntropyError::new("unexpected EOF"));
+                }
+                let start = Instant::now();
+                while !self.1.load(Ordering::SeqCst) {
+                    assert!(start.elapsed() < Duration::from_secs(10), "no second read");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                buf.copy_from_slice(&golden_input());
+                Ok(())
+            }
+        }
+        let dir = TempDir::new("run-warning");
+        let out = dir.path().join("saved");
+        let config = config(
+            &[
+                "--json",
+                "--prefix",
+                ADDRESS,
+                "--workers",
+                "2",
+                "--generator",
+                "independent",
+            ],
+            Some(&out),
+        );
+        let source = OneFails(AtomicBool::new(false), AtomicBool::new(false));
+        let ran = run_with(&config, &source, &open_output_target, 0);
+        assert_eq!(ran.code, 3, "{}", ran.stdout);
+        assert!(ran.stdout.starts_with("{\"status\":\"partial\","));
+        assert!(
+            ran.stdout
+                .contains("\"deviations\":[\"secure random source failed: unexpected EOF\"]"),
+            "{}",
+            ran.stdout
+        );
+        assert!(std::fs::read(&out).expect("identity") == golden_file());
+    }
+}

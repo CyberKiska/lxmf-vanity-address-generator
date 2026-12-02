@@ -11,6 +11,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use lxmf_vanity_core::entropy::{EntropyError, EntropySource};
 use lxmf_vanity_platform::{FileId, FileMeta};
@@ -30,6 +31,8 @@ pub(crate) struct FaultRule {
     /// A read or write transfers only this many bytes before reporting `err`.
     pub(crate) short: usize,
     pub(crate) err: Option<OutputError>,
+    /// Time the matching call is held back, to run it past a deadline.
+    pub(crate) delay: Duration,
 }
 
 impl FaultRule {
@@ -40,6 +43,7 @@ impl FaultRule {
             after: false,
             short: 0,
             err: Some(err),
+            delay: Duration::ZERO,
         }
     }
 
@@ -51,7 +55,13 @@ impl FaultRule {
             after: false,
             short: 0,
             err: None,
+            delay: Duration::ZERO,
         }
+    }
+
+    pub(crate) fn delayed(mut self, delay: Duration) -> FaultRule {
+        self.delay = delay;
+        self
     }
 
     pub(crate) fn after(mut self) -> FaultRule {
@@ -106,11 +116,16 @@ impl Faults {
             *calls += 1;
             *calls
         };
-        state
+        let rule = state
             .rules
             .iter()
             .find(|r| r.op == op && (r.nth == 0 || r.nth == count))
-            .cloned()
+            .cloned();
+        drop(state);
+        if let Some(rule) = &rule {
+            std::thread::sleep(rule.delay);
+        }
+        rule
     }
 
     /// Port of `faultDir.operation`.
