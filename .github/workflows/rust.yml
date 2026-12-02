@@ -45,7 +45,7 @@ jobs:
       - name: Run Rust tests
         shell: bash
         working-directory: rust
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
       - name: Check the dependency allowlist
         shell: bash
         run: python scripts/check_rust_deps.py
