@@ -178,6 +178,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lxmf-vanity-ct-timing"
+version = "2.0.0-dev"
+dependencies = [
+ "ed25519-dalek",
+ "getrandom",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
 name = "lxmf-vanity-platform"
 version = "2.0.0-dev"
 dependencies = [
