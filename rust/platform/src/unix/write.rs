@@ -16,10 +16,9 @@ use std::path::Path;
 /// for `ENOSYS`, `ENOTSUP` and `EOPNOTSUPP`) plus `ENOTSUP`, `ENOSYS` and `EXDEV`. `EPERM` is
 /// not in the set: a filesystem that refuses hard links with `EPERM` fails the preflight.
 fn link_unsupported(err: Errno) -> bool {
-    matches!(
-        err,
-        Errno::NOSYS | Errno::NOTSUP | Errno::OPNOTSUPP | Errno::XDEV
-    )
+    // A list, not a pattern: Linux gives ENOTSUP and EOPNOTSUPP one value (macOS does not), so a
+    // `matches!` pattern has an unreachable arm there.
+    [Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::XDEV].contains(&err)
 }
 
 /// Go's `errDirSyncUnsupported` condition in `syncDirectory`: `EINVAL` or `ENOTSUP`.
