@@ -76,6 +76,9 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertEqual(jobs["build"]["permissions"], {"contents": "read"})
         self.assertTrue({"smoke", "compatibility"} <= set(jobs["attest"]["needs"]))
         self.assertIn("attest", jobs["release"]["needs"])
+        # A release-candidate tag is attested but not published.
+        self.assertIn("!contains(github.ref, '-rc.')", jobs["release"]["if"])
+        self.assertNotIn("-rc.", jobs["attest"]["if"] + jobs["rust-attest"]["if"])
         for name in ("attest", "release"):
             job = jobs[name]
             self.assertIn("github.event_name == 'push'", job["if"])

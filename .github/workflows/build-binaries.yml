@@ -836,8 +836,9 @@ jobs:
             artifacts/rust-candidate-lxmf-vanity-windows-arm64/lxmf-vanity-windows-arm64.exe
           create-storage-record: false
 
+  # Release candidates (v2.0.0-rc.N) are built, checked and attested, never published.
   release:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.')
     needs: [build, attest]
     runs-on: ubuntu-latest
     timeout-minutes: 10
