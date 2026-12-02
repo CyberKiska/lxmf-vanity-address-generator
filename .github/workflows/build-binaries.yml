@@ -319,9 +319,463 @@ jobs:
           path: conformance-pinned-*.json
           retention-days: 30
 
+  # The Rust release candidates (v2). They are built, checked and attested next to the Go
+  # artifacts, which stay the published ones. Their bundle names never match "lxmf-vanity-*".
+  # RustSec advisories for this very commit; both attest jobs wait for it. Same steps as rust.yml.
+  advisories:
+    name: Rust advisories for this commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+      # Must match the record in rust/deny.toml (workflow_test.py checks it).
+      CARGO_DENY_VERSION: 0.22.2
+      CARGO_DENY_SHA256: 9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
+      CARGO_DENY_URL: https://github.com/EmbarkStudios/cargo-deny/releases/download
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          cargo -V
+      - name: Fetch the locked crates
+        shell: bash
+        working-directory: rust
+        run: cargo fetch --locked
+      - name: Download the pinned cargo-deny and verify its sha256
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="cargo-deny-$CARGO_DENY_VERSION-x86_64-unknown-linux-musl"
+          mkdir "$RUNNER_TEMP/cargo-deny"
+          cd "$RUNNER_TEMP/cargo-deny"
+          curl -sSfL --max-time 300 -o cargo-deny.tar.gz "$CARGO_DENY_URL/$CARGO_DENY_VERSION/$name.tar.gz"
+          # An exact comparison: `sha256sum -c` can accept a malformed digest line.
+          test "$(sha256sum cargo-deny.tar.gz | cut -d' ' -f1)" = "$CARGO_DENY_SHA256"
+          tar -xzf cargo-deny.tar.gz --strip-components=1 "$name/cargo-deny"
+      - name: Check RustSec advisories and yanked versions
+        shell: bash
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          status=0
+          "$RUNNER_TEMP/cargo-deny/cargo-deny" --locked check -D index-failure -D index-cache-load-failure advisories || status=$?
+          for database in "${CARGO_HOME:-$HOME/.cargo}"/advisory-dbs/*/; do
+            git -C "$database" log -1 --format='RustSec advisory database %H (%cI)' | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$status"
+
+  # Each target is built twice, on two fresh runners. Only the "candidate" copy is checked,
+  # executed and attested; "rebuild" exists to compare bytes.
+  rust-build:
+    name: Rust ${{ matrix.copy }} build (${{ matrix.platform.goos }}/${{ matrix.platform.goarch }})
+    needs: build
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [candidate, rebuild]
+        platform:
+          - {goos: linux, goarch: amd64, runner: ubuntu-latest, target: x86_64-unknown-linux-musl}
+          - {goos: linux, goarch: arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl}
+          - {goos: darwin, goarch: arm64, runner: macos-15, target: aarch64-apple-darwin}
+          - {goos: windows, goarch: amd64, runner: windows-latest, target: x86_64-pc-windows-msvc}
+          - {goos: windows, goarch: arm64, runner: windows-11-arm, target: aarch64-pc-windows-msvc}
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+      TARGET_OS: ${{ matrix.platform.goos }}
+      TARGET_ARCH: ${{ matrix.platform.goarch }}
+      TRIPLE: ${{ matrix.platform.target }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.14'
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component llvm-tools --target "$TRIPLE" --no-self-update
+          rustc -Vv
+          cargo -V
+      - name: Vendor the locked crates
+        shell: bash
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          mkdir .cargo
+          cargo vendor --locked --versioned-dirs vendor > .cargo/config.toml
+      - name: Check the vendored sources against Cargo.lock
+        shell: bash
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          python -I - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import sys
+          import tomllib
+
+          lock = tomllib.loads(Path("Cargo.lock").read_text(encoding="utf-8"))
+          expected = {f"{p['name']}-{p['version']}": p["checksum"] for p in lock["package"] if "checksum" in p}
+          found = {path.name for path in Path("vendor").iterdir()}
+          if not expected or found != set(expected):
+              sys.exit(f"vendored packages differ from Cargo.lock: {sorted(found ^ set(expected))}")
+          for name, checksum in expected.items():
+              root = Path("vendor", name)
+              record = json.loads((root / ".cargo-checksum.json").read_text(encoding="utf-8"))
+              if record["package"] != checksum:
+                  sys.exit(f"{name}: package checksum differs from Cargo.lock")
+              files = {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                       for p in root.rglob("*") if p.is_file() and p.name != ".cargo-checksum.json"}
+              if files != record["files"]:
+                  sys.exit(f"{name}: files differ from the vendored checksum list")
+          print(f"{len(expected)} vendored packages match Cargo.lock")
+          PY
+      - name: Check the third-party inventory against the vendored sources
+        if: matrix.platform.goos == 'linux' && matrix.platform.goarch == 'amd64'
+        shell: bash
+        working-directory: rust
+        run: python ../scripts/rust_inventory.py --check
+      # No target-cpu and no target-feature except the static CRT on Windows.
+      - name: Build the release binary offline from the vendored sources
+        shell: bash
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          python -I - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          # Test-only: with it, the build script accepts other cryptography backends.
+          if "LXMF_VANITY_ALLOW_BACKEND_OVERRIDE" in os.environ:
+              sys.exit("LXMF_VANITY_ALLOW_BACKEND_OVERRIDE must be unset in a release build")
+          if not os.environ.get("VERSION"):
+              sys.exit("VERSION is empty")
+          triple = os.environ["TRIPLE"]
+          flags = [f"--remap-path-prefix={path}={name}" for path, name in (
+              (Path.cwd().parent, "/src"),
+              (os.environ.get("CARGO_HOME") or Path.home() / ".cargo", "/cargo"),
+              (os.environ.get("RUSTUP_HOME") or Path.home() / ".rustup", "/rustup"))]
+          environment = dict(os.environ, LXMF_VANITY_VERSION=os.environ["VERSION"])
+          if triple.endswith("-linux-musl"):
+              # The toolchain's own linker and musl objects: no system compiler, linker or libc.
+              flags.append("-Clinker=rust-lld")
+              if triple.startswith("aarch64"):
+                  # rustc makes a static PIE for x86-64 musl but not for this target, so name the
+                  # objects and options it uses there. The erratum fix is the target's own: rustc
+                  # passes it only to a C compiler driver, not to rust-lld.
+                  sysroot = subprocess.run(["rustc", "--print", "sysroot"], check=True, stdout=subprocess.PIPE,
+                                           text=True).stdout.strip()
+                  objects = Path(sysroot, "lib/rustlib", triple, "lib/self-contained")
+                  flags += ["-Clink-self-contained=no", f"-Lnative={objects}"]
+                  flags += [f"-Clink-arg={argument}" for argument in (
+                      "--fix-cortex-a53-843419", "-pie", "--no-dynamic-linker", "-ztext",
+                      *(objects / name for name in ("rcrt1.o", "crti.o", "crtbeginS.o", "crtendS.o", "crtn.o")))]
+          elif triple.endswith("-windows-msvc"):
+              # Static CRT; /Brepro keeps timestamps out of the executable.
+              flags += ["-Ctarget-feature=+crt-static", "-Clink-arg=/Brepro"]
+          elif triple == "aarch64-apple-darwin":
+              environment["MACOSX_DEPLOYMENT_TARGET"] = "13.0"
+          else:
+              sys.exit(f"not a release target: {triple}")
+          # Prints the linker command, with its paths and versions, for the build information.
+          flags.append("--print=link-args")
+          environment["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
+          result = subprocess.run(["cargo", "build", "--release", "--locked", "--offline", "--target", triple,
+                                   "-p", "lxmf-vanity-cli"], env=environment, stdout=subprocess.PIPE)
+          sys.stdout.buffer.write(result.stdout)
+          if result.returncode != 0:
+              sys.exit(result.returncode)
+          if not result.stdout.strip():
+              sys.exit("the linker command was not printed; was the binary relinked?")
+          Path("link-args.txt").write_bytes(result.stdout)
+          Path("rustflags.txt").write_text("".join(f"{flag}\n" for flag in flags), encoding="utf-8")
+          PY
+      - name: Assemble the bundle (binary, checksum, build information, license notices)
+        shell: bash
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          python -I - <<'PY'
+          import hashlib
+          import html
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tomllib
+
+          def run(*command):
+              return subprocess.run(command, check=True, capture_output=True, text=True, encoding="utf-8",
+                                    errors="replace").stdout.strip()
+
+          def lf(path):  # a Windows checkout has CRLF; the bundles and hashes use the committed bytes
+              return Path(path).read_bytes().replace(b"\r\n", b"\n")
+
+          triple, target_os = os.environ["TRIPLE"], os.environ["TARGET_OS"]
+          suffix = ".exe" if target_os == "windows" else ""
+          name = f"lxmf-vanity-{target_os}-{os.environ['TARGET_ARCH']}{suffix}"
+          bundle = Path("../bundle")
+          bundle.mkdir()
+          binary = bundle / name
+          shutil.copy(Path(os.environ.get("CARGO_TARGET_DIR") or "target", triple, "release",
+                           f"lxmf-vanity{suffix}"), binary)
+          digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+          (bundle / f"{name}.sha256").write_bytes(f"{digest}  {name}\n".encode())
+          (bundle / "LICENSE").write_bytes(lf("../LICENSE"))
+          (bundle / "THIRD_PARTY_LICENSES.txt").write_bytes(lf("THIRD_PARTY_LICENSES.txt"))
+
+          # The standard library and musl are not Cargo packages; their notices come from the toolchain.
+          sysroot = Path(run("rustc", "--print", "sysroot"))
+          documents = sysroot / "share/doc/rust"
+          shutil.copy(documents / "COPYRIGHT-library.html", bundle / "RUST_STD_COPYRIGHT.html")
+          (bundle / "RUST_STD_LICENSES.txt").write_bytes(b"".join(
+              f"{'=' * 80}\n{license}\n{'-' * 80}\n\n".encode() + lf(documents / f"licenses/{license}.txt") + b"\n"
+              for license in ("MIT", "Apache-2.0", "LLVM-exception", "Unicode-3.0", "BSD-2-Clause")))
+          tools = []
+          if target_os == "linux":
+              page = html.unescape((documents / "COPYRIGHT.html").read_text(encoding="utf-8"))
+              owner = re.search(r"Copyright © 2005-\d{4} Rich Felker, et al\.", page)
+              math = re.search(r"The musl libc COPYRIGHT file also includes.*?extremely permissive terms\.",
+                               page, re.S)
+              terms = lf(documents / "licenses/MIT.txt").decode()
+              start = terms.find("Permission is hereby granted")
+              if not owner or not math or start < 0:
+                  sys.exit("the toolchain's documents no longer state musl's copyright; review the notice")
+              (bundle / "MUSL_NOTICE.txt").write_bytes((
+                  "The Linux binaries of lxmf-vanity are statically linked with musl libc\n"
+                  "(https://musl.libc.org/), as distributed with the Rust toolchain. musl is\n"
+                  "licensed under the MIT license. Copyright line and notes as quoted in the Rust\n"
+                  f"toolchain's documentation:\n\n{owner[0]}\n\n{terms[start:].strip()}\n\n{math[0]}\n").encode())
+              host = re.search(r"^host: (\S+)$", run("rustc", "-vV"), re.M)[1]
+              tools.append("linker: " + run(str(sysroot / f"lib/rustlib/{host}/bin/rust-lld"), "-flavor", "gnu",
+                                            "--version"))
+              for path in sorted((sysroot / f"lib/rustlib/{triple}/lib/self-contained").iterdir()):
+                  tools.append(f"musl object {path.name}: sha256 {hashlib.sha256(path.read_bytes()).hexdigest()}")
+          elif target_os == "darwin":
+              tools += ["MACOSX_DEPLOYMENT_TARGET: 13.0", run("xcodebuild", "-version"),
+                        "SDK: " + run("xcrun", "--show-sdk-version"), run("cc", "--version"),
+                        "linker: " + run("xcrun", "ld", "-version_details")]
+
+          profile = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["profile"]["release"]
+          inspection = run(sys.executable, "../scripts/inspect_binary.py", "--target", triple, str(binary))
+          information = [
+              f"artifact: {name}", f"sha256: {digest}", f"commit: {os.environ['GITHUB_SHA']}",
+              # The binary's own report: version, compiler and target.
+              f"version: {os.environ['VERSION']}", f"--version: {run(str(binary.resolve()), '--version')}",
+              run("rustc", "-vV"), run("cargo", "-V"), f"target: {triple}", f"release profile: {profile}",
+              "cryptography and entropy backends: defaults (the build script refuses overrides)",
+              f"Cargo.lock sha256: {hashlib.sha256(lf('Cargo.lock')).hexdigest()}",
+              f"rust/THIRD_PARTY.md sha256: {hashlib.sha256(lf('THIRD_PARTY.md')).hexdigest()}",
+              "rustflags:", Path("rustflags.txt").read_text(encoding="utf-8").strip(),
+              *tools, "binary inspection:", inspection,
+              "link command:", Path("link-args.txt").read_text(encoding="utf-8", errors="replace").strip(),
+          ]
+          (bundle / f"{name}.build-info.txt").write_bytes(("\n".join(information) + "\n").encode())
+          print("\n".join(information[:-2]))
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-${{ matrix.copy }}-lxmf-vanity-${{ matrix.platform.goos }}-${{ matrix.platform.goarch }}
+          if-no-files-found: error
+          path: bundle
+          retention-days: 60
+
+  # Downloaded bytes only: no checkout and no build. Linux x86-64 must be identical; the other
+  # targets are recorded.
+  rust-reproduce:
+    name: Rust reproducibility
+    needs: rust-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: rust-candidate-*
+          path: candidate
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: rust-rebuild-*
+          path: rebuild
+      - name: Compare the two builds of each target byte for byte
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=0
+          for name in linux-amd64 linux-arm64 darwin-arm64 windows-amd64 windows-arm64; do
+            file="lxmf-vanity-$name"
+            case "$name" in windows-*) file="$file.exe" ;; esac
+            first="candidate/rust-candidate-lxmf-vanity-$name/$file"
+            second="rebuild/rust-rebuild-lxmf-vanity-$name/$file"
+            test -s "$first"
+            test -s "$second"
+            if cmp -s "$first" "$second"; then
+              echo "$file: reproducible, sha256 $(sha256sum "$first" | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            echo "$file: NOT reproducible, sha256 $(sha256sum "$first" | cut -d' ' -f1) and $(sha256sum "$second" | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$name" = linux-amd64 ]; then status=1; else echo "::warning::$file is not reproducible"; fi
+          done
+          exit "$status"
+
+  # Executes the downloaded candidate bytes natively and never builds.
+  rust-smoke:
+    name: Rust native checks (${{ matrix.goos }}/${{ matrix.goarch }})
+    needs: [build, rust-build]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {goos: linux, goarch: amd64, runner: ubuntu-latest, target: x86_64-unknown-linux-musl}
+          - {goos: linux, goarch: arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl}
+          - {goos: darwin, goarch: arm64, runner: macos-15, target: aarch64-apple-darwin}
+          - {goos: windows, goarch: amd64, runner: windows-latest, target: x86_64-pc-windows-msvc}
+          - {goos: windows, goarch: arm64, runner: windows-11-arm, target: aarch64-pc-windows-msvc}
+    env:
+      TARGET_OS: ${{ matrix.goos }}
+      TARGET_ARCH: ${{ matrix.goarch }}
+      TRIPLE: ${{ matrix.target }}
+      RELEASE_URL: https://github.com/${{ github.repository }}/releases/download
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.14'
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: rust-candidate-lxmf-vanity-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: artifact
+      - name: Verify digests and execute the downloaded artifact (never rebuild)
+        id: verify
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.build.outputs.version }}
+        run: python scripts/smoke_artifact.py --directory artifact
+      # On Windows the import check is what shows that no Visual C++ runtime is needed: the
+      # hosted runners have one installed.
+      - name: Inspect the linkage of the downloaded artifact
+        if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          suffix=''
+          if [ "$TARGET_OS" = windows ]; then suffix=.exe; fi
+          python scripts/inspect_binary.py --target "$TRIPLE" "artifact/lxmf-vanity-$TARGET_OS-$TARGET_ARCH$suffix"
+      - name: Download the pinned release asset and verify its sha256
+        id: download
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -I - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import sys
+          import urllib.request
+
+          target = f"{os.environ['TARGET_OS']}-{os.environ['TARGET_ARCH']}"
+          suffix = ".exe" if os.environ["TARGET_OS"] == "windows" else ""
+          record = json.loads(Path("conformance/reference.json").read_text(encoding="utf-8"))
+          tag = record["tag"]
+          name = record["artifacts"][target]["file"]
+          digest = record["artifacts"][target]["sha256"]
+          if not (re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) and name == f"lxmf-vanity-{target}{suffix}"
+                  and re.fullmatch(r"[0-9a-f]{64}", digest)):
+              sys.exit("conformance/reference.json: unexpected tag, file name or sha256")
+          with urllib.request.urlopen(f"{os.environ['RELEASE_URL']}/{tag}/{name}", timeout=120) as response:
+              data = response.read(64 << 20)  # larger than any release binary; a cut-off file fails the digest
+          if hashlib.sha256(data).hexdigest() != digest:
+              sys.exit(f"{name}: sha256 does not match conformance/reference.json")
+          Path("pinned").mkdir()
+          path = Path("pinned") / name
+          path.write_bytes(data)
+          path.chmod(0o755)
+          print(f"Verified {name} ({tag}, sha256 {digest})")
+          PY
+      - name: Conformance suite (all cases except slow)
+        if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          suffix=''
+          if [ "$TARGET_OS" = windows ]; then suffix=.exe; fi
+          python -I conformance/run.py --binary "artifact/lxmf-vanity-$TARGET_OS-$TARGET_ARCH$suffix" --exclude-tag slow --report "conformance-rust-$TARGET_OS-$TARGET_ARCH.json"
+      - name: Conformance suite (slow cases, one retry)
+        if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          suffix=''
+          if [ "$TARGET_OS" = windows ]; then suffix=.exe; fi
+          for attempt in 1 2; do
+            if python -I conformance/run.py --binary "artifact/lxmf-vanity-$TARGET_OS-$TARGET_ARCH$suffix" --tag slow --report "conformance-rust-slow-$TARGET_OS-$TARGET_ARCH-attempt-$attempt.json"; then
+              exit 0
+            fi
+            echo "::warning::Slow conformance cases failed on attempt $attempt of 2."
+          done
+          exit 1
+      - name: Differential conformance against the pinned reference (all cases except slow)
+        if: ${{ !cancelled() && steps.verify.outcome == 'success' && steps.download.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          suffix=''
+          if [ "$TARGET_OS" = windows ]; then suffix=.exe; fi
+          python -I conformance/run.py --binary "artifact/lxmf-vanity-$TARGET_OS-$TARGET_ARCH$suffix" --reference "pinned/lxmf-vanity-$TARGET_OS-$TARGET_ARCH$suffix" --exclude-tag slow --report "conformance-rust-differential-$TARGET_OS-$TARGET_ARCH.json"
+      - name: Differential conformance against the pinned reference (slow cases, one retry)
+        if: ${{ !cancelled() && steps.verify.outcome == 'success' && steps.download.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          suffix=''
+          if [ "$TARGET_OS" = windows ]; then suffix=.exe; fi
+          for attempt in 1 2; do
+            if python -I conformance/run.py --binary "artifact/lxmf-vanity-$TARGET_OS-$TARGET_ARCH$suffix" --reference "pinned/lxmf-vanity-$TARGET_OS-$TARGET_ARCH$suffix" --tag slow --report "conformance-rust-differential-slow-$TARGET_OS-$TARGET_ARCH-attempt-$attempt.json"; then
+              exit 0
+            fi
+            echo "::warning::Slow conformance cases failed on attempt $attempt of 2."
+          done
+          exit 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: conformance-rust-${{ matrix.goos }}-${{ matrix.goarch }}
+          if-no-files-found: ignore
+          path: conformance-rust-*.json
+          retention-days: 30
+
   attest:
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [build, smoke, compatibility]
+    needs: [build, smoke, compatibility, advisories]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -348,6 +802,38 @@ jobs:
             artifacts/lxmf-vanity-darwin-arm64
             artifacts/lxmf-vanity-windows-amd64.exe
             artifacts/lxmf-vanity-windows-arm64.exe
+          create-storage-record: false
+
+  # Same design as attest, for the Rust candidates: nothing is checked out or executed, and
+  # only the tested bytes are attested. They are not published.
+  rust-attest:
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: [rust-build, rust-reproduce, rust-smoke, advisories]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: rust-candidate-*
+          path: artifacts
+      - name: Check immutable artifact bundle digests
+        working-directory: artifacts
+        run: |
+          set -euo pipefail
+          test "$(find . -name '*.sha256' | wc -l)" -eq 5
+          for bundle in */; do (cd "$bundle" && sha256sum -c ./*.sha256); done
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            artifacts/rust-candidate-lxmf-vanity-linux-amd64/lxmf-vanity-linux-amd64
+            artifacts/rust-candidate-lxmf-vanity-linux-arm64/lxmf-vanity-linux-arm64
+            artifacts/rust-candidate-lxmf-vanity-darwin-arm64/lxmf-vanity-darwin-arm64
+            artifacts/rust-candidate-lxmf-vanity-windows-amd64/lxmf-vanity-windows-amd64.exe
+            artifacts/rust-candidate-lxmf-vanity-windows-arm64/lxmf-vanity-windows-arm64.exe
           create-storage-record: false
 
   release:
