@@ -7,6 +7,10 @@ on:
         description: Test the Linux/amd64 artifact built by the calling workflow
         type: boolean
         default: false
+      candidate:
+        description: Check only "go" or "rust"; empty checks both
+        type: string
+        default: ''
   workflow_dispatch:
   schedule:
     - cron: '17 5 * * *'
@@ -21,6 +25,12 @@ jobs:
   reference:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        candidate: ${{ fromJSON(inputs.candidate && format('["{0}"]', inputs.candidate) || '["go","rust"]') }}
+    env:
+      BINARY: ${{ matrix.candidate == 'rust' && 'lxmf-vanity-rust' || 'lxmf-vanity-linux-amd64' }}
     outputs:
       rns: ${{ steps.resolve.outputs.rns }}
       lxmf: ${{ steps.resolve.outputs.lxmf }}
@@ -29,28 +39,53 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        if: ${{ !inputs.use_release_binary }}
+        if: matrix.candidate == 'go' && !inputs.use_release_binary
         env:
           GOTOOLCHAIN: auto # Let the pinned action select go.mod's toolchain; it then sets local.
         with:
           go-version-file: go.mod
           cache: false
       - name: Build the standalone reference-check binary
-        if: ${{ !inputs.use_release_binary }}
+        if: matrix.candidate == 'go' && !inputs.use_release_binary
         run: |
           set -eu
           test "$(go env GOVERSION)" = "$(awk '$1 == "toolchain" {print $2}' go.mod)"
           make build BINARY=lxmf-vanity-linux-amd64
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        if: inputs.use_release_binary
+        if: matrix.candidate == 'go' && inputs.use_release_binary
         with:
           name: lxmf-vanity-linux-amd64
       - name: Verify the release executable
-        if: inputs.use_release_binary
+        if: matrix.candidate == 'go' && inputs.use_release_binary
         run: |
           set -eu
           sha256sum -c lxmf-vanity-linux-amd64.sha256
           chmod u+x lxmf-vanity-linux-amd64
+      - name: Build the Rust candidate from this commit
+        if: matrix.candidate == 'rust' && !inputs.use_release_binary
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.1
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component llvm-tools --no-self-update
+          cargo -V
+          cargo build --release --locked -p lxmf-vanity-cli
+          cp target/release/lxmf-vanity "../$BINARY"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: matrix.candidate == 'rust' && inputs.use_release_binary
+        with:
+          name: rust-candidate-lxmf-vanity-linux-amd64
+          path: rust-candidate
+      - name: Verify the Rust candidate's digest
+        if: matrix.candidate == 'rust' && inputs.use_release_binary
+        run: |
+          set -eu
+          # An exact comparison: `sha256sum -c` can accept a malformed digest line.
+          digest=$(sha256sum rust-candidate/lxmf-vanity-linux-amd64 | cut -d' ' -f1)
+          test "$digest  lxmf-vanity-linux-amd64" = "$(cat rust-candidate/lxmf-vanity-linux-amd64.sha256)"
+          cp rust-candidate/lxmf-vanity-linux-amd64 "$BINARY"
+          chmod u+x "$BINARY"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.14'
@@ -62,6 +97,7 @@ jobs:
           python -m venv .venv
           .venv/bin/python scripts/install_reference.py
       - name: Mandatory core and explicitly classified interop checks
+        if: matrix.candidate == 'go'
         shell: bash
         run: |
           set -euo pipefail
@@ -80,12 +116,24 @@ jobs:
               exit "$status"
             fi
           done
+      # Release qualification: every check must complete, so recognised drift (exit 3) fails too.
+      - name: Rust candidate, every check with both providers
+        if: matrix.candidate == 'rust'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum "$BINARY" | tee reference-checks.log
+          for provider in pyca internal; do
+            .venv/bin/python scripts/rns_compatibility_oracle.py \
+              --check testdata/rns-identity-vectors.json --binary "$BINARY" \
+              --checks all --lxmf required --provider "$provider" 2>&1 | tee -a reference-checks.log
+          done
       - name: Verify an identity with the independent manual verifier
         run: |
           set -eu
           identity_dir=$(mktemp -d)
           trap 'rm -rf -- "$identity_dir"' EXIT
-          ./lxmf-vanity-linux-amd64 --prefix 0 --workers 1 --out "$identity_dir/saved"
+          "./$BINARY" --prefix 0 --workers 1 --out "$identity_dir/saved"
           .venv/bin/python verify.py "$identity_dir/saved" --manual-only
       - name: Record selected versions, provider output and wheel provenance
         if: always()
@@ -104,7 +152,8 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: reference-provenance
+          # reference-notify.yml downloads the Go name.
+          name: reference-provenance${{ matrix.candidate == 'rust' && '-rust' || '' }}
           if-no-files-found: warn
           path: |
             reference-selection.json

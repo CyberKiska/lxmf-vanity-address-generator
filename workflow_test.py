@@ -272,7 +272,8 @@ class WorkflowPolicyTests(unittest.TestCase):
         for forbidden in ("secrets.", "token", "actions/cache", "go run", "pull_request_target"):
             self.assertNotIn(forbidden, text)
         self.assertEqual(job["env"]["RELEASE_URL"], "https://github.com/${{ github.repository }}/releases/download")
-        for name in workflow["jobs"].keys() - {"compatibility", "attest", "rust-attest", "release"}:
+        for name in workflow["jobs"].keys() - {"compatibility", "rust-compatibility", "attest", "rust-attest",
+                                               "release"}:
             for step in workflow["jobs"][name]["steps"]:
                 uses = step.get("uses", "./")
                 self.assertTrue(uses.startswith("./") or re.fullmatch(r"[\w./-]+@[0-9a-f]{40}", uses), uses)
@@ -600,7 +601,8 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertIn("attest", jobs["release"]["needs"])
 
         job = jobs["rust-attest"]
-        self.assertCountEqual(job["needs"], ["rust-build", "rust-reproduce", "rust-smoke", "advisories"])
+        self.assertCountEqual(job["needs"], ["rust-build", "rust-reproduce", "rust-smoke", "rust-compatibility",
+                                             "advisories"])
         self.assertEqual(job["if"], jobs["attest"]["if"])
         self.assertEqual(job["permissions"], jobs["attest"]["permissions"])
         for step in job["steps"]:
@@ -717,6 +719,91 @@ class WorkflowPolicyTests(unittest.TestCase):
                 result = subprocess.run([BASH, "-c", 'export PATH="$PWD:$PATH"\n' + script], cwd=root, env=env,
                                         capture_output=True, timeout=10)
                 self.assertEqual(result.returncode == 0, passes, (core, interop, result.stderr))
+
+    def compat_step(self, name):
+        return next(s for s in self.workflows["reference-compat"]["jobs"]["reference"]["steps"]
+                    if s.get("name", "").startswith(name))
+
+    def test_reference_checks_are_read_only_pinned_secretless_and_cover_both_candidates(self):
+        workflow = self.workflows["reference-compat"]
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertEqual(set(workflow["jobs"]), {"reference"})
+        job = workflow["jobs"]["reference"]
+        self.assertNotIn("permissions", job)
+        self.assertNotIn("if", job)
+        for forbidden in ("secrets.", "token", "actions/cache", "pull_request_target", "continue-on-error"):
+            self.assertNotIn(forbidden, json.dumps(workflow))
+        for step in job["steps"]:
+            self.assertRegex(step.get("uses", "x/y@" + "0" * 40), r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
+        self.assertIs(job["steps"][0]["with"]["persist-credentials"], False)
+        # No input (schedule, manual run) means both candidates.
+        self.assertIn("""|| '["go","rust"]'""", job["strategy"]["matrix"]["candidate"])
+        jobs = self.workflows["build-binaries"]["jobs"]
+        for name, candidate, needs in (("compatibility", "go", "build"),
+                                       ("rust-compatibility", "rust", "rust-build")):
+            self.assertEqual(jobs[name], {"needs": needs, "uses": "./.github/workflows/reference-compat.yml",
+                                          "with": {"use_release_binary": True, "candidate": candidate},
+                                          "permissions": {"contents": "read"}})
+        self.assertNotIn("rust-compatibility", jobs["attest"]["needs"] + jobs["release"]["needs"])
+        # The Rust candidate is the called run's bundle, or is built here, before upstream code is installed.
+        build = self.compat_step("Build the Rust candidate")
+        channel = tomllib.loads((Path(__file__).parent / "rust/rust-toolchain.toml").read_text())["toolchain"]
+        self.assertEqual(build["env"], {"RUSTUP_TOOLCHAIN": channel["channel"]})
+        self.assertIn("cargo build --release --locked -p lxmf-vanity-cli", build["run"])
+        self.assertEqual(build["if"], "matrix.candidate == 'rust' && !inputs.use_release_binary")
+        download = next(s for s in job["steps"] if s.get("with", {}).get("name", "").startswith("rust-candidate-"))
+        self.assertEqual(download["with"], {"name": "rust-candidate-lxmf-vanity-linux-amd64",
+                                            "path": "rust-candidate"})
+        verify = self.compat_step("Verify the Rust candidate's digest")
+        self.assertEqual(download["if"], verify["if"])
+        self.assertEqual(verify["if"], "matrix.candidate == 'rust' && inputs.use_release_binary")
+        install = self.compat_step("Install exact selected wheels")
+        order = [job["steps"].index(s) for s in (build, download, verify, install,
+                                                 self.compat_step("Rust candidate, every check"))]
+        self.assertEqual(order, sorted(order))
+        self.assertIn('"./$BINARY" --prefix', self.compat_step("Verify an identity")["run"])
+        self.assertNotIn("if", self.compat_step("Verify an identity"))
+
+    def test_rust_candidate_is_used_only_when_its_digest_matches(self):
+        step = self.compat_step("Verify the Rust candidate's digest")
+        if subprocess.run([BASH, "-c", "command -v sha256sum"], capture_output=True).returncode:
+            self.skipTest("requires sha256sum")
+        name, data = "lxmf-vanity-linux-amd64", b"candidate bytes"
+        good = hashlib.sha256(data).hexdigest()
+        for record, passes in ((f"{good}  {name}\n", True), (f"{'0' * 64}  {name}\n", False),
+                               (f"{good}  other\n", False), ("", False)):
+            with self.subTest(record=record), tempfile.TemporaryDirectory() as directory:
+                bundle = Path(directory, "rust-candidate")
+                bundle.mkdir()
+                (bundle / name).write_bytes(data)
+                (bundle / f"{name}.sha256").write_bytes(record.encode())
+                result = self.run_script(step["run"], directory, BINARY="lxmf-vanity-rust")
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+                self.assertEqual(Path(directory, "lxmf-vanity-rust").is_file(), passes)
+
+    def test_rust_candidate_checks_run_everything_with_both_providers_and_fail_closed(self):
+        step = self.compat_step("Rust candidate, every check")
+        self.assertEqual(step["if"], "matrix.candidate == 'rust'")
+        if subprocess.run([BASH, "-c", "command -v sha256sum"], capture_output=True).returncode:
+            self.skipTest("requires sha256sum")
+        for failing, code in ((None, 0), ("pyca", 1), ("pyca", 3), ("internal", 1), ("internal", 3)):
+            with self.subTest(failing=failing, code=code), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / ".venv/bin").mkdir(parents=True)
+                reference = root / ".venv/bin/python"
+                reference.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> calls\n'
+                                     'case "$*" in *"--provider $FAILING") exit "$CODE";; esac\n', newline="\n")
+                reference.chmod(0o700)
+                (root / "candidate").write_bytes(b"bytes")
+                result = self.run_script(step["run"], root, BINARY="candidate", FAILING=failing or "none",
+                                         CODE=str(code))
+                self.assertEqual(result.returncode == 0, failing is None, result.stderr)
+                calls = (root / "calls").read_text().splitlines()
+                expected = ("scripts/rns_compatibility_oracle.py --check testdata/rns-identity-vectors.json "
+                            "--binary candidate --checks all --lxmf required --provider ")
+                providers = ("pyca",) if failing == "pyca" else ("pyca", "internal")
+                self.assertEqual(calls, [expected + provider for provider in providers])
+                self.assertIn(hashlib.sha256(b"bytes").hexdigest(), (root / "reference-checks.log").read_text())
 
     def test_issue_failure_notification_is_deduplicated(self):
         job = self.workflows["reference-notify"]["jobs"]["notify-failure"]
