@@ -156,6 +156,50 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertIn("steps.download.outcome == 'success'", slow["if"])
         self.assertEqual(steps["download"]["if"], "steps.record.outputs.present == 'true'")
 
+    def test_rust_differential_job_is_read_only_secretless_and_compares_with_the_pinned_bytes(self):
+        workflow = self.workflows["rust"]
+        job = workflow["jobs"]["differential"]
+        pinned = self.workflows["build-binaries"]["jobs"]["pinned-reference"]
+        self.assertEqual(job["permissions"], {"contents": "read"})
+        self.assertEqual(job["if"], pinned["if"])
+        self.assertEqual(job["strategy"]["matrix"]["include"], pinned["strategy"]["matrix"]["include"])
+        self.assertEqual(job["env"], pinned["env"])
+        for forbidden in ("secrets.", "token", "actions/cache", "go run", "pull_request_target"):
+            self.assertNotIn(forbidden, json.dumps(job))
+        for step in job["steps"]:
+            self.assertRegex(step.get("uses", "x/y@" + "0" * 40), r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
+            self.assertNotIn("cache", step.get("uses", "") + str(step.get("with", {})))
+        steps = {s.get("name"): s for s in job["steps"]}
+        # Byte for byte the download that the pinned-reference tests below execute.
+        download = steps["Download the pinned release asset and verify its sha256"]
+        self.assertEqual(download["run"], self.pinned_step("Download the pinned")["run"])
+        self.assertEqual(download["id"], "download")
+        self.assertNotIn("if", download)
+        build = steps["Build the Rust command-line tool (release)"]
+        self.assertIn("cargo build --release --locked", build["run"])
+        full, slow = (s for s in job["steps"] if "conformance/run.py" in s.get("run", ""))
+        order = [job["steps"].index(s) for s in (download, build, full, slow)]
+        self.assertEqual(order, sorted(order))
+        for step in (full, slow):
+            self.assertIn('python -I conformance/run.py --binary "rust/target/release/lxmf-vanity$suffix" '
+                          '--reference "pinned/lxmf-vanity-$TARGET_OS-$TARGET_ARCH$suffix"', step["run"])
+            self.assertNotIn("matrix", step.get("if", ""))
+        self.assertIn("--exclude-tag slow", full["run"])
+        self.assertNotIn("if", full)
+        self.assertIn("--tag slow", slow["run"])
+        self.assertEqual(slow["run"].count("for attempt in 1 2; do"), 1)
+        for outcome in ("steps.download.outcome == 'success'", "steps.build.outcome == 'success'"):
+            self.assertIn(outcome, slow["if"])
+        windows = steps["Windows save tests against the Go reference"]
+        self.assertIn("matrix.goos == 'windows'", windows["if"])
+        self.assertIn("steps.download.outcome == 'success'", windows["if"])
+        self.assertIn("--test windows_save", windows["run"])
+        self.assertTrue(windows["env"]["LXMF_GO_REFERENCE"].startswith("${{ github.workspace }}/pinned/"))
+        self.assertIn("python-path", windows["env"]["LXMF_PYTHON"])
+        upload = job["steps"][-1]
+        self.assertTrue(upload["uses"].startswith("actions/upload-artifact@"))
+        self.assertEqual(upload["with"]["path"], "conformance-differential-*.json")
+
     def pinned_step(self, name):
         return next(s for s in self.workflows["build-binaries"]["jobs"]["pinned-reference"]["steps"]
                     if s.get("name", "").startswith(name))

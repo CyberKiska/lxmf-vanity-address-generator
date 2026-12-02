@@ -55,3 +55,115 @@ jobs:
       - name: Check the generated Rust test vectors
         shell: bash
         run: python scripts/gen_rust_test_vectors.py --check
+
+  # The Rust command-line tool against the pinned Go release, on every native release target.
+  differential:
+    name: Rust against Go reference (${{ matrix.goos }}/${{ matrix.goarch }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {goos: linux, goarch: amd64, runner: ubuntu-latest}
+          - {goos: linux, goarch: arm64, runner: ubuntu-24.04-arm}
+          - {goos: darwin, goarch: arm64, runner: macos-15}
+          - {goos: windows, goarch: amd64, runner: windows-latest}
+          - {goos: windows, goarch: arm64, runner: windows-11-arm}
+    env:
+      TARGET_OS: ${{ matrix.goos }}
+      TARGET_ARCH: ${{ matrix.goarch }}
+      RELEASE_URL: https://github.com/${{ github.repository }}/releases/download
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        id: python
+        with:
+          python-version: '3.14.7'
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc -Vv
+          cargo -V
+      - name: Download the pinned release asset and verify its sha256
+        id: download
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -I - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import sys
+          import urllib.request
+
+          target = f"{os.environ['TARGET_OS']}-{os.environ['TARGET_ARCH']}"
+          suffix = ".exe" if os.environ["TARGET_OS"] == "windows" else ""
+          record = json.loads(Path("conformance/reference.json").read_text(encoding="utf-8"))
+          tag = record["tag"]
+          name = record["artifacts"][target]["file"]
+          digest = record["artifacts"][target]["sha256"]
+          if not (re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) and name == f"lxmf-vanity-{target}{suffix}"
+                  and re.fullmatch(r"[0-9a-f]{64}", digest)):
+              sys.exit("conformance/reference.json: unexpected tag, file name or sha256")
+          with urllib.request.urlopen(f"{os.environ['RELEASE_URL']}/{tag}/{name}", timeout=120) as response:
+              data = response.read(64 << 20)  # larger than any release binary; a cut-off file fails the digest
+          if hashlib.sha256(data).hexdigest() != digest:
+              sys.exit(f"{name}: sha256 does not match conformance/reference.json")
+          Path("pinned").mkdir()
+          path = Path("pinned") / name
+          path.write_bytes(data)
+          path.chmod(0o755)
+          print(f"Verified {name} ({tag}, sha256 {digest})")
+          PY
+      - name: Build the Rust command-line tool (release)
+        id: build
+        shell: bash
+        working-directory: rust
+        run: cargo build --release --locked -p lxmf-vanity-cli
+      - name: Differential conformance (all cases except slow)
+        shell: bash
+        run: |
+          set -euo pipefail
+          suffix=''
+          if [ "$TARGET_OS" = windows ]; then suffix=.exe; fi
+          python -I conformance/run.py --binary "rust/target/release/lxmf-vanity$suffix" --reference "pinned/lxmf-vanity-$TARGET_OS-$TARGET_ARCH$suffix" --exclude-tag slow --report "conformance-differential-$TARGET_OS-$TARGET_ARCH.json"
+      - name: Differential conformance (slow cases, one retry)
+        if: ${{ !cancelled() && steps.download.outcome == 'success' && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          suffix=''
+          if [ "$TARGET_OS" = windows ]; then suffix=.exe; fi
+          for attempt in 1 2; do
+            if python -I conformance/run.py --binary "rust/target/release/lxmf-vanity$suffix" --reference "pinned/lxmf-vanity-$TARGET_OS-$TARGET_ARCH$suffix" --tag slow --report "conformance-differential-slow-$TARGET_OS-$TARGET_ARCH-attempt-$attempt.json"; then
+              exit 0
+            fi
+            echo "::warning::Slow conformance cases failed on attempt $attempt of 2."
+          done
+          exit 1
+      # The same tests run in the check job; only here do they also cross-inspect with Go.
+      - name: Windows save tests against the Go reference
+        if: ${{ !cancelled() && matrix.goos == 'windows' && steps.download.outcome == 'success' }}
+        shell: bash
+        working-directory: rust
+        env:
+          LXMF_GO_REFERENCE: ${{ github.workspace }}/pinned/lxmf-vanity-${{ matrix.goos }}-${{ matrix.goarch }}.exe
+          LXMF_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: cargo test --release --locked -p lxmf-vanity-cli --test windows_save
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: conformance-differential-${{ matrix.goos }}-${{ matrix.goarch }}
+          if-no-files-found: ignore
+          path: conformance-differential-*.json
+          retention-days: 30
