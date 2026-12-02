@@ -135,6 +135,35 @@ class WorkflowPolicyTests(unittest.TestCase):
                       "-x86_64-unknown-linux-musl.tar.gz", record)
         self.assertEqual(env["CARGO_DENY_URL"], "https://github.com/EmbarkStudios/cargo-deny/releases/download")
 
+    def test_fallback_backend_job_is_read_only_pinned_secretless_and_the_only_override(self):
+        workflow = self.workflows["rust"]
+        job = workflow["jobs"]["fallback-backends"]
+        self.assertEqual(job["permissions"], {"contents": "read"})
+        self.assertNotIn("if", job)
+        for forbidden in ("secrets.", "token", "actions/cache", "pull_request_target", "cargo install"):
+            self.assertNotIn(forbidden, json.dumps(job))
+        reviewed = {s["uses"] for s in workflow["jobs"]["check"]["steps"] if "uses" in s}
+        for step in job["steps"]:
+            self.assertNotIn("if", step)
+            self.assertNotIn("continue-on-error", step)
+            self.assertNotIn("env", step)
+            if "uses" in step:
+                self.assertIn(step["uses"], reviewed)
+                self.assertNotIn("cache", str(step.get("with", {})))
+        self.assertIs(job["steps"][0]["with"]["persist-credentials"], False)
+        self.assertEqual(job["env"], {
+            "RUSTFLAGS": '--cfg curve25519_dalek_backend="serial" --cfg sha2_backend="soft"',
+            "LXMF_VANITY_ALLOW_BACKEND_OVERRIDE": "1"})
+        commands = [s.get("run", "") for s in job["steps"]]
+        self.assertIn("cargo test --workspace --locked --no-fail-fast", commands)
+        self.assertIn("python scripts/check_rust_deps.py", commands)
+        # No other job, in any workflow, may override a backend or pass the variable.
+        for name, other in self.workflows.items():
+            rest = {k: v for k, v in other.items() if k != "jobs"}
+            rest["jobs"] = {k: v for k, v in other["jobs"].items() if (name, k) != ("rust", "fallback-backends")}
+            for forbidden in ("LXMF_VANITY_ALLOW_BACKEND_OVERRIDE", "RUSTFLAGS"):
+                self.assertNotIn(forbidden, json.dumps(rest), name)
+
     def test_cargo_deny_is_unpacked_only_when_its_sha256_matches(self):
         job = self.workflows["rust"]["jobs"]["supply-chain"]
         step = next(s for s in job["steps"] if s.get("name", "").startswith("Download the pinned cargo-deny"))
