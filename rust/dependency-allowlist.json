@@ -19,6 +19,12 @@
       "rustix",
       "signal-hook",
       "windows-sys"
+    ],
+    "lxmf-vanity-ct-timing": [
+      "ed25519-dalek",
+      "getrandom",
+      "x25519-dalek",
+      "zeroize"
     ]
   },
   "build_time_code": {

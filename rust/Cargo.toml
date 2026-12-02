@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["core", "cli", "platform"]
+members = ["core", "cli", "platform", "tools/ct_timing"]
+# tools/ct_timing is only for the timing review; a plain `cargo build` leaves it out.
+default-members = ["core", "cli", "platform"]
 
 [workspace.package]
 version = "2.0.0-dev"

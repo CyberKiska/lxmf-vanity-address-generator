@@ -1,0 +1,21 @@
+[package]
+name = "lxmf-vanity-ct-timing"
+description = "Statistical timing check of the secret-dependent operations; never shipped"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[[bin]]
+name = "ct_timing"
+path = "src/main.rs"
+
+[dependencies]
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true
