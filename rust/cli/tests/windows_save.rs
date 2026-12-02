@@ -1,9 +1,8 @@
 #![cfg(windows)]
 #![expect(clippy::expect_used, reason = "test code")]
 //! Process-level checks of the Windows output policy and the full save path, on a native Windows
-//! host. Each test needs the save path (P3-02 and P3-05), so each is `#[ignore]`d until that
-//! lands; the owner-run Windows CI then runs them with `--include-ignored` (see
-//! `rust/platform/WINDOWS.md`). An ignored test is reported as ignored, never as a pass.
+//! host. `LXMF_GO_REFERENCE` (the Go release binary) adds the cross-inspection check, as the
+//! differential CI job does; `LXMF_PYTHON` names the interpreter for the smoke script.
 //!
 //! The binary writes only into a directory this file creates under the system temporary
 //! directory and removes afterwards. Identities are disposable and made here.
@@ -95,7 +94,6 @@ fn strings(array: &str) -> BTreeSet<String> {
 
 // Go: validatePlatformOutputSecurity (config.go), reached before any output is opened.
 #[test]
-#[ignore = "pending P3-05: the save path is not wired yet"]
 fn a_write_without_an_acknowledgement_is_refused_and_creates_nothing() {
     let scratch = Scratch::new("refuse");
     let out = scratch.0.join("saved");
@@ -116,7 +114,6 @@ fn a_write_without_an_acknowledgement_is_refused_and_creates_nothing() {
 
 // Go: the notice set smoke_artifact.py allows on Windows, a 64-byte identity, a public sidecar.
 #[test]
-#[ignore = "pending P3-05: the save path is not wired yet"]
 fn a_saved_identity_reports_exactly_the_allowed_windows_notices() {
     for flag in [
         "--allow-weak-output-protection",
@@ -150,7 +147,6 @@ fn a_saved_identity_reports_exactly_the_allowed_windows_notices() {
 
 // Go: scripts/smoke_artifact.py, run the way the artifact workflow runs it.
 #[test]
-#[ignore = "pending P3-05: the save path is not wired yet"]
 fn the_artifact_smoke_script_accepts_this_binary() {
     let arch = if cfg!(target_arch = "aarch64") {
         "arm64"

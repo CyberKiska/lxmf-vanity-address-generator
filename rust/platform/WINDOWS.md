@@ -133,12 +133,12 @@ Part of `cargo test -p lxmf-vanity-platform --locked` (unit tests in `src/window
 
 ### Output policy
 
-`cli/src/output/policy.rs` holds Go's `validatePlatformOutputSecurity` (refusal text verbatim), the two derived values `main.go` computes from the flags, and the two "verification is unavailable" errors that become the two `Weak output protection explicitly accepted: …` notices. The refusal happens before any output is opened. The save path (P3-05) calls it; until then the end-to-end tests in `cli/tests/windows_save.rs` are `#[ignore]`d.
+`cli/src/output/policy.rs` holds Go's `validatePlatformOutputSecurity` (refusal text verbatim), the two derived values `main.go` computes from the flags, and the two "verification is unavailable" errors that become the two `Weak output protection explicitly accepted: …` notices. The refusal happens before any output is opened. The save path calls it, and the end-to-end tests in `cli/tests/windows_save.rs` check both.
 
 Run them (and everything else) natively with:
 
 ```text
-cd rust && cargo test --workspace --locked -- --include-ignored
+cd rust && cargo test --workspace --locked
 ```
 
 `LXMF_GO_REFERENCE` (the Go v1.0.0 `windows-<arch>.exe`) enables the cross-inspection check; `LXMF_PYTHON` names the interpreter for `scripts/smoke_artifact.py` (default `python`).
