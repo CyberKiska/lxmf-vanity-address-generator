@@ -68,7 +68,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             path = Path(__file__).parent / ".github/workflows" / (name + ".yml")
             result = subprocess.run(["ruby", "-rjson", "-ryaml", "-e",
                                      "puts JSON.generate(YAML.load_file(ARGV[0]))", str(path)],
-                                    check=True, capture_output=True, text=True)
+                                    check=True, capture_output=True, text=True, encoding="utf-8")
             cls.workflows[name] = json.loads(result.stdout)
 
     def test_privileged_jobs_do_not_execute_project_or_reference_code(self):
