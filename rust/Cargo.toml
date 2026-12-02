@@ -30,11 +30,6 @@ windows-sys = { version = "=0.61.2", default-features = false }
 unsafe_code = "forbid"
 unused_must_use = "deny"
 
-# The skeleton crates declare their approved dependencies before any code uses
-# them. Remove this (or set "warn") once every dependency is in use.
-[workspace.lints.cargo]
-unused_dependencies = "allow"
-
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
