@@ -208,10 +208,14 @@ mod tests {
     use super::super::fault::{
         BrokenEntropy, ConstantEntropy, FaultRule, TempDir, faulty, test_output,
     };
+    #[cfg(windows)]
+    use super::super::fault::{make_junction, remove_junction};
     use super::super::{OutputError, open_output_target};
     use super::*;
     use std::cell::RefCell;
     use std::io;
+    #[cfg(windows)]
+    use std::path::PathBuf;
     use std::rc::Rc;
     use std::time::{Duration, Instant};
 
@@ -517,6 +521,9 @@ mod tests {
         out.preflight().unwrap();
     }
 
+    // Windows refuses to rename a directory that is open (no FILE_SHARE_DELETE, as in Go), so
+    // there the requested path changes through a junction instead (below).
+    #[cfg(unix)]
     #[test]
     fn the_location_check_names_a_moved_directory() {
         let dir = TempDir::new("moved");
@@ -547,6 +554,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_preflight_reports_a_directory_replaced_during_it() {
         let dir = TempDir::new("replaced");
@@ -570,6 +578,70 @@ mod tests {
                 .is_none(),
             "probes left in the original directory"
         );
+    }
+
+    /// Two directories and a junction to the first one.
+    #[cfg(windows)]
+    fn junction_to_a(tag: &str) -> (TempDir, PathBuf, PathBuf, PathBuf) {
+        let dir = TempDir::new(tag);
+        let (a, b, link) = (
+            dir.path().join("a"),
+            dir.path().join("b"),
+            dir.path().join("link"),
+        );
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        make_junction(&link, &a);
+        (dir, a, b, link)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_location_check_names_a_retargeted_junction() {
+        let (_dir, _a, b, link) = junction_to_a("junction");
+        let out = test_output(&link.join("saved"));
+        out.check_location().unwrap();
+        remove_junction(&link);
+        make_junction(&link, &b);
+        let err = out.check_location().unwrap_err();
+        assert_eq!(
+            text(&err),
+            format!(
+                "output directory {:?} moved or was replaced; files are inside the originally opened directory, which is no longer at the requested path",
+                link.to_string_lossy()
+            )
+        );
+        // A path that is gone altogether is the reopen error.
+        remove_junction(&link);
+        let err = out.check_location().unwrap_err();
+        let prefix = format!(
+            r"reopen output directory to verify its location: open {}\.: ",
+            link.display()
+        );
+        assert!(text(&err).starts_with(&prefix), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_preflight_reports_a_junction_retargeted_during_it() {
+        let (_dir, a, b, link) = junction_to_a("junction-preflight");
+        let (mut out, faults) = faulty(&link.join("saved"));
+        let (path, other) = (link.clone(), b.clone());
+        faults.link_with(move |_, _| {
+            remove_junction(&path);
+            make_junction(&path, &other);
+            Err(OutputError::from_io(&io::ErrorKind::Unsupported.into()))
+        });
+        let err = out.preflight().unwrap_err();
+        assert!(text(&err).contains("moved or was replaced"), "{err}");
+        // The probes were made and removed in the originally opened directory only.
+        for directory in [a, b] {
+            assert!(
+                std::fs::read_dir(&directory).unwrap().next().is_none(),
+                "probes left in {}",
+                directory.display()
+            );
+        }
     }
 
     // ---- overlap -------------------------------------------------------------------------

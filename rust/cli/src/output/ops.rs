@@ -179,9 +179,9 @@ impl DirOps for RealDir {
 
     fn current_path_identity(&self) -> Result<FileId, OutputError> {
         self.dir.current_path_identity().map_err(|e| {
-            // Go names the path it reopened: `open <dir>/.`
+            // Go names the path it reopened: `<dir>` + `os.PathSeparator` + `.`
             let mut path = path_bytes(self.dir.path().as_os_str()).into_owned();
-            path.extend_from_slice(b"/.");
+            path.extend_from_slice(if cfg!(windows) { br"\." } else { b"/." });
             OutputError::path("open", &path, &e)
         })
     }
