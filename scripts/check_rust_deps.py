@@ -5,7 +5,8 @@ For each release target the guard runs `cargo metadata --locked --filter-platfor
 when a member declares an unlisted dependency, the resolved package set or an enabled feature differs
 from the reviewed list, a package comes from a git or path source, a package with a build script or
 procedural macro is not marked reviewed, or a backend-selecting cfg is set through RUSTFLAGS or a
-Cargo config file.
+Cargo config file. For the test-only fallback build, LXMF_VANITY_ALLOW_BACKEND_OVERRIDE=1 lets the two
+portable fallbacks through RUSTFLAGS with a warning.
 
 Cargo reports each package's features once for the whole graph, not per platform, so the reviewed
 feature lists are what `cargo metadata` prints, which can be a superset of what one target compiles.
@@ -35,8 +36,13 @@ TARGETS = (
     "aarch64-pc-windows-msvc",
 )
 CRATES_IO = {"registry+https://github.com/rust-lang/crates.io-index", "sparse+https://index.crates.io/"}
-# Cfgs that select a different random-number or curve backend than the reviewed default.
-FORBIDDEN_CFGS = ("getrandom_backend", "curve25519_dalek_backend", "curve25519_dalek_bits")
+# Cfgs that select a different random-number, curve or hash backend than the reviewed default.
+FORBIDDEN_CFGS = ("getrandom_backend", "curve25519_dalek_backend", "curve25519_dalek_bits",
+                  "sha2_backend", "sha2_256_backend", "sha2_512_backend")
+# Test only: with this variable set to 1, exactly these portable fallbacks pass through an
+# environment variable, with a warning. Release jobs must not set it; cli/build.rs has the same rule.
+OVERRIDE_VARIABLE = "LXMF_VANITY_ALLOW_BACKEND_OVERRIDE"
+PORTABLE_FALLBACKS = ('curve25519_dalek_backend="serial"', 'sha2_backend="soft"')
 
 
 def cargo_command():
@@ -44,10 +50,25 @@ def cargo_command():
     return ["rustup", "run", channel, "cargo"] if shutil.which("rustup") else ["cargo"]
 
 
+def shipping_environment(environment):
+    """The environment without the allowed portable fallbacks, so that cargo resolves the shipped graph:
+    the serial curve backend drops curve25519-dalek-derive on x86-64.
+    """
+    result = dict(environment)
+    if result.get(OVERRIDE_VARIABLE) == "1":
+        for name in [n for n in result if n.endswith("RUSTFLAGS")]:
+            for flag in PORTABLE_FALLBACKS:
+                # With its `--cfg`, in the space and unit-separator (CARGO_ENCODED_RUSTFLAGS) spellings.
+                for spelling in (f"--cfg {flag}", f"--cfg\x1f{flag}", f"--cfg={flag}"):
+                    result[name] = result[name].replace(spelling, "")
+    return result
+
+
 def run_metadata(target):
     command = cargo_command() + ["metadata", "--locked", "--format-version", "1",
                                  "--manifest-path", str(RUST / "Cargo.toml"), "--filter-platform", target]
-    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=300)
+    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=300,
+                            env=shipping_environment(os.environ))
     if result.returncode != 0:
         raise RuntimeError(f"cargo metadata failed for {target}:\n{result.stderr.strip()}")
     return json.loads(result.stdout)
@@ -137,6 +158,12 @@ def check_build_config(environment, config_texts):
     problems = []
     for name, value in sorted(environment.items()):
         if name.endswith("RUSTFLAGS"):
+            if environment.get(OVERRIDE_VARIABLE) == "1":
+                for flag in PORTABLE_FALLBACKS:
+                    if flag in value:
+                        print(f"warning: {name} sets {flag}; allowed because {OVERRIDE_VARIABLE}=1 "
+                              "(test-only build, never ship it)", file=sys.stderr)
+                        value = value.replace(flag, "")
             problems += [f"environment variable {name} sets {cfg}" for cfg in FORBIDDEN_CFGS if cfg in value]
     for path, text in sorted(config_texts.items()):
         problems += [f"Cargo config {path} sets {cfg}" for cfg in FORBIDDEN_CFGS if cfg in text]

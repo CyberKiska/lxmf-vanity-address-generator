@@ -58,7 +58,9 @@ const GOARCH: &str = match go_arch(std::env::consts::ARCH) {
 };
 
 /// Build facts for the release bundles. The build script refuses every backend
-/// override, so the backends are always the defaults.
+/// override, so the backends are always the defaults. The exception is the
+/// test-only fallback build (`LXMF_VANITY_ALLOW_BACKEND_OVERRIDE`), which is
+/// never shipped.
 #[cfg_attr(
     not(test),
     expect(
@@ -179,4 +181,7 @@ mod tests {
     //   RUSTFLAGS='--cfg curve25519_dalek_bits="32"' cargo build -p lxmf-vanity-cli
     //
     // Each must fail with "lxmf-vanity build script: CARGO_CFG_<NAME> is set ...".
+    // The same holds for `--cfg sha2_backend="soft"`. With
+    // LXMF_VANITY_ALLOW_BACKEND_OVERRIDE=1 only the serial and soft fallbacks
+    // build, with a warning.
 }
