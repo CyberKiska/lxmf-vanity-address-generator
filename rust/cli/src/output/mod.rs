@@ -563,6 +563,14 @@ mod tests {
         PathBuf::from(String::from_utf8(out.full_path(&record.name)).unwrap())
     }
 
+    /// Puts a different file at `path`. It is made while the original still exists, so it cannot
+    /// get the original's inode number (ext4 reuses a freed one at once).
+    fn replace(dir: &TempDir, path: &Path, data: &[u8]) {
+        let other = dir.path().join("replacement");
+        std::fs::write(&other, data).unwrap();
+        std::fs::rename(&other, path).unwrap();
+    }
+
     // ---- errors --------------------------------------------------------------------------
 
     #[test]
@@ -610,19 +618,31 @@ mod tests {
     fn real_operations_name_the_call_and_the_entry_like_os_root() {
         let dir = TempDir::new("messages");
         let out = test_output(&dir.path().join("saved"));
+        // The text after the call and the entry is the system's own, as in Go, so it is only
+        // known here on Unix.
+        let check = |error: &OutputError, call: &str, unix: &str| {
+            if cfg!(unix) {
+                assert_eq!(text(error), format!("{call}: {unix}"));
+            } else {
+                assert!(text(error).starts_with(&format!("{call}: ")), "{error}");
+            }
+        };
+        let missing = "no such file or directory";
         let err = out.root.lstat(OsStr::new("nope")).unwrap_err();
-        assert_eq!(text(&err), "statat nope: no such file or directory");
+        check(&err, "statat nope", missing);
         assert!(err.is_not_exist());
         let err = out.root.remove(OsStr::new("nope")).unwrap_err();
-        assert_eq!(text(&err), "removeat nope: no such file or directory");
+        check(&err, "removeat nope", missing);
+        assert!(err.is_not_exist());
         let err = out.root.link(OsStr::new("a"), OsStr::new("b")).unwrap_err();
-        assert_eq!(text(&err), "linkat a b: no such file or directory");
+        check(&err, "linkat a b", missing);
+        assert!(err.is_not_exist());
         drop(out.root.create_exclusive(OsStr::new("a")).unwrap());
         let err = out.root.create_exclusive(OsStr::new("a")).err().unwrap();
-        assert_eq!(text(&err), "openat a: file exists");
+        check(&err, "openat a", "file exists");
         assert!(err.is_exist());
         let err = out.root.link(OsStr::new("a"), OsStr::new("a")).unwrap_err();
-        assert_eq!(text(&err), "linkat a a: file exists");
+        check(&err, "linkat a a", "file exists");
         assert!(err.is_exist() && !err.link_unsupported());
     }
 
@@ -852,8 +872,7 @@ mod tests {
             path.display()
         );
         // A new file with the same bytes is not the file this process wrote.
-        std::fs::remove_file(&path).unwrap();
-        std::fs::write(&path, [3u8; 64]).unwrap();
+        replace(&dir, &path, &[3u8; 64]);
         assert_eq!(
             text(&out.verify_owned(&record, &[3u8; 64], false).unwrap_err()),
             want
@@ -934,8 +953,9 @@ mod tests {
         // Already gone is fine.
         out.remove_owned(&record).unwrap();
         // A replacement is left alone and reported.
+        let record = written(&mut out, &[3u8; 64]);
         let path = path_of(&out, &record);
-        std::fs::write(&path, b"theirs").unwrap();
+        replace(&dir, &path, b"theirs");
         let err = out.remove_owned(&record).unwrap_err();
         assert_eq!(
             text(&err),

@@ -382,6 +382,24 @@ impl Drop for TempDir {
     }
 }
 
+/// `mklink /J` needs no privilege.
+#[cfg(windows)]
+pub(crate) fn make_junction(link: &Path, target: &Path) {
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "mklink /J failed: {status:?}");
+}
+
+/// `remove_dir` removes the junction itself, never what it points to.
+#[cfg(windows)]
+pub(crate) fn remove_junction(link: &Path) {
+    std::fs::remove_dir(link).unwrap();
+}
+
 /// Port of `testOutput`: a real target for `path`; Windows has no verifiable protection yet.
 pub(crate) fn test_output(path: &Path) -> OutputTarget {
     let mut target = open_output_target(path.as_os_str()).unwrap();
