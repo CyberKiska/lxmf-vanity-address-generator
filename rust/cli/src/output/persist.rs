@@ -660,8 +660,11 @@ mod tests {
         let mut state = Vec::new();
         let record = put(&mut out, &golden_bytes(), &mut state);
         let path = dir.path().join(&record.name);
-        std::fs::remove_file(&path).unwrap();
-        std::fs::write(&path, b"someone else's file").unwrap();
+        // Made while the retained file still exists, so it cannot get that file's inode number
+        // (ext4 reuses a freed one at once).
+        let theirs = dir.path().join("replacement");
+        std::fs::write(&theirs, b"someone else's file").unwrap();
+        std::fs::rename(&theirs, &path).unwrap();
         let saved = out
             .persist(OsStr::new("saved"), &golden_bytes(), &mut state)
             .unwrap();
