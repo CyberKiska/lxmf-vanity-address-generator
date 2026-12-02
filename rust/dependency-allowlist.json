@@ -28,7 +28,7 @@
     ]
   },
   "build_time_code": {
-    "curve25519-dalek 5.0.0": {
+    "curve25519-dalek 5.1.0": {
       "kinds": [
         "build-script"
       ],
@@ -85,7 +85,7 @@
       "const-oid 0.10.3": "",
       "cpufeatures 0.3.1": "",
       "crypto-common 0.2.2": "",
-      "curve25519-dalek 5.0.0": "digest,precomputed-tables,zeroize",
+      "curve25519-dalek 5.1.0": "digest,precomputed-tables,zeroize",
       "curve25519-dalek-derive 0.1.1": "",
       "digest 0.11.3": "alloc,block-api,default,oid",
       "ed25519 3.0.0": "",
@@ -119,7 +119,7 @@
       "const-oid 0.10.3": "",
       "cpufeatures 0.3.1": "",
       "crypto-common 0.2.2": "",
-      "curve25519-dalek 5.0.0": "digest,precomputed-tables,zeroize",
+      "curve25519-dalek 5.1.0": "digest,precomputed-tables,zeroize",
       "digest 0.11.3": "alloc,block-api,default,oid",
       "ed25519 3.0.0": "",
       "ed25519-dalek 3.0.0": "default,fast,zeroize",
@@ -148,7 +148,7 @@
       "const-oid 0.10.3": "",
       "cpufeatures 0.3.1": "",
       "crypto-common 0.2.2": "",
-      "curve25519-dalek 5.0.0": "digest,precomputed-tables,zeroize",
+      "curve25519-dalek 5.1.0": "digest,precomputed-tables,zeroize",
       "digest 0.11.3": "alloc,block-api,default,oid",
       "ed25519 3.0.0": "",
       "ed25519-dalek 3.0.0": "default,fast,zeroize",
@@ -175,7 +175,7 @@
       "const-oid 0.10.3": "",
       "cpufeatures 0.3.1": "",
       "crypto-common 0.2.2": "",
-      "curve25519-dalek 5.0.0": "digest,precomputed-tables,zeroize",
+      "curve25519-dalek 5.1.0": "digest,precomputed-tables,zeroize",
       "curve25519-dalek-derive 0.1.1": "",
       "digest 0.11.3": "alloc,block-api,default,oid",
       "ed25519 3.0.0": "",
@@ -204,7 +204,7 @@
       "const-oid 0.10.3": "",
       "cpufeatures 0.3.1": "",
       "crypto-common 0.2.2": "",
-      "curve25519-dalek 5.0.0": "digest,precomputed-tables,zeroize",
+      "curve25519-dalek 5.1.0": "digest,precomputed-tables,zeroize",
       "digest 0.11.3": "alloc,block-api,default,oid",
       "ed25519 3.0.0": "",
       "ed25519-dalek 3.0.0": "default,fast,zeroize",

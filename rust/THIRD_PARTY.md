@@ -28,7 +28,7 @@ superset of what one target compiles. "reviewed" is the flag in
 | const-oid | 0.10.3 | Apache-2.0 OR MIT | linked | none | all | none |
 | cpufeatures | 0.3.1 | MIT OR Apache-2.0 | linked | none | all | none |
 | crypto-common | 0.2.2 | MIT OR Apache-2.0 | linked | none | all | none |
-| curve25519-dalek | 5.0.0 | BSD-3-Clause | linked | build-script (reviewed) | all | digest, precomputed-tables, zeroize |
+| curve25519-dalek | 5.1.0 | BSD-3-Clause | linked | build-script (reviewed) | all | digest, precomputed-tables, zeroize |
 | curve25519-dalek-derive | 0.1.1 | MIT/Apache-2.0 | build only | proc-macro (reviewed) | linux-amd64, windows-amd64 | none |
 | digest | 0.11.3 | MIT OR Apache-2.0 | linked | none | all | alloc, block-api, default, oid |
 | ed25519 | 3.0.0 | Apache-2.0 OR MIT | linked | none | all | none |
@@ -67,7 +67,7 @@ superset of what one target compiles. "reviewed" is the flag in
 | const-oid | 0.10.3 | registry+https://github.com/rust-lang/crates.io-index | be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a |
 | cpufeatures | 0.3.1 | registry+https://github.com/rust-lang/crates.io-index | 5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566 |
 | crypto-common | 0.2.2 | registry+https://github.com/rust-lang/crates.io-index | ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453 |
-| curve25519-dalek | 5.0.0 | registry+https://github.com/rust-lang/crates.io-index | b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23 |
+| curve25519-dalek | 5.1.0 | registry+https://github.com/rust-lang/crates.io-index | 94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f |
 | curve25519-dalek-derive | 0.1.1 | registry+https://github.com/rust-lang/crates.io-index | f46882e17999c6cc590af592290432be3bce0428cb0d5f8b6715e4dc7b383eb3 |
 | digest | 0.11.3 | registry+https://github.com/rust-lang/crates.io-index | f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2 |
 | ed25519 | 3.0.0 | registry+https://github.com/rust-lang/crates.io-index | 29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a |
@@ -103,7 +103,7 @@ These packages run code on the build machine. Reviewer and date are filled in by
 
 | Package | Version | What it does | Reviewer | Reviewed on |
 | --- | --- | --- | --- | --- |
-| curve25519-dalek | 5.0.0 | Build script: reads Cargo's target settings and the rustc version (through `rustc_version`) and emits cfg flags that select the field size and the curve backend. It selects AVX-512 when the target features `avx512ifma` and `avx512vl` are on. | pending | pending |
+| curve25519-dalek | 5.1.0 | Build script: reads Cargo's target settings and the rustc version (through `rustc_version`) and emits cfg flags that select the field size and the curve backend. It selects AVX-512 when the target features `avx512ifma` and `avx512vl` are on. | pending | pending |
 | curve25519-dalek-derive | 0.1.1 | Procedural macro: rewrites annotated items into `#[target_feature]` functions and safe wrappers for the SIMD backends. It only transforms tokens. | pending | pending |
 | getrandom | 0.4.3 | Build script: sets one cfg flag when the memory sanitizer is on. | pending | pending |
 | libc | 0.2.191 | Build script: runs `rustc --version` and emits cfg flags from the target settings. It runs `freebsd-version` or `emcc` only for FreeBSD CI or Emscripten, which are not release targets. | pending | pending |

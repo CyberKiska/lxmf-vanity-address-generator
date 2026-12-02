@@ -32,7 +32,7 @@ ALLOWED_LICENSES = {"MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", 
 # One entry per package version with a build script or procedural macro:
 # (what it does, reviewer, review date). A new version needs a new entry.
 BUILD_TIME_REVIEW = {
-    "curve25519-dalek 5.0.0": (
+    "curve25519-dalek 5.1.0": (
         "Build script: reads Cargo's target settings and the rustc version (through `rustc_version`) "
         "and emits cfg flags that select the field size and the curve backend. It selects AVX-512 "
         "when the target features `avx512ifma` and `avx512vl` are on.", "pending", "pending"),
