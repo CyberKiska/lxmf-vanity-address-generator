@@ -91,6 +91,7 @@ jobs:
     uses: ./.github/workflows/reference-compat.yml
     with:
       use_release_binary: true
+      candidate: go
     permissions:
       contents: read
 
@@ -773,6 +774,17 @@ jobs:
           path: conformance-rust-*.json
           retention-days: 30
 
+  # The same reference checks on the Rust candidate's bytes. A separate call, so that the Go
+  # attestation and release never wait for a Rust build.
+  rust-compatibility:
+    needs: rust-build
+    uses: ./.github/workflows/reference-compat.yml
+    with:
+      use_release_binary: true
+      candidate: rust
+    permissions:
+      contents: read
+
   attest:
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: [build, smoke, compatibility, advisories]
@@ -808,7 +820,7 @@ jobs:
   # only the tested bytes are attested. They are not published.
   rust-attest:
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [rust-build, rust-reproduce, rust-smoke, advisories]
+    needs: [rust-build, rust-reproduce, rust-smoke, rust-compatibility, advisories]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
