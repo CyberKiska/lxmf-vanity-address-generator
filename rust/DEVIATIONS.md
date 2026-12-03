@@ -14,8 +14,8 @@ This file lists every intended difference between the Go v1 command-line tool an
 | `DEV-entropy-failure` | If the system random source fails, the tool reports an error instead of crashing, and can still save a match already found. | Deliberate | owner, 2026-12-02 (accepted) | implemented |
 | `DEV-inspect-conflict-order` | `--inspect` with several other flags always names the first one. | Improvement | decided (D-9) | implemented |
 | `DEV-pattern-lowercase-unicode` | A few unusual non-ASCII patterns get a different one of two error messages. | Unavoidable | nothing to decide | implemented |
-| `DEV-close-errors` | An error reported only when a file is closed goes unnoticed; saved files are still flushed and read back. | Unavoidable | **new entry, for review** | implemented |
-| `DEV-linux-static` | The Linux release binary is a static PIE and also runs on musl systems. | Deliberate | decided (R-6) | implemented (release builds; CI run pending) |
+| `DEV-close-errors` | An error reported only when a file is closed goes unnoticed; saved files are still flushed and read back. | Unavoidable | accepted at review (2026-12-02) | implemented |
+| `DEV-linux-static` | The Linux release binary is a static PIE and also runs on musl systems. | Deliberate | decided (R-6) | implemented (release builds; CI green 2026-12-03) |
 | `DEV-windows-reserved-extension` | On Windows, names such as `CON.txt` are refused on every version. | Deliberate | accepted (owner, 2026-12-02) | implemented |
 
 ## Entries
