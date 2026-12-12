@@ -7,8 +7,11 @@ through the [maintainer profile](https://github.com/CyberKiska). Do not attach
 private identities or exports, crash/core dumps, shell history, or backups.
 Provide a public test vector or a freshly generated disposable identity instead.
 
-The current `main` revision and newest published release receive fixes. Older
-releases and untested reference versions do not have a compatibility guarantee.
+This is the Go v1 maintenance branch. Version 2 (Rust) is developed on `main`.
+Go v1 is supported until 2027-12-31: the newest v1 patch release receives fixes,
+limited to security, protocol-correctness and key-loss or recovery problems. The
+`v1.0.0` tag stays frozen as the differential-test reference. Older releases and
+untested reference versions do not have a compatibility guarantee.
 The default Go build uses only the standard library; Python reference packages
 are test-time dependencies executed in disposable, read-only CI jobs.
 
