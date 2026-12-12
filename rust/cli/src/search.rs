@@ -298,11 +298,25 @@ impl Searcher {
                 }
             });
             let mut handles = Vec::with_capacity(workers);
+            let shared = &shared;
             for _ in 0..workers {
                 if stop.is_stopped() {
                     break;
                 }
-                match thread::Builder::new().spawn_scoped(scope, || self.worker(&shared)) {
+                // Reserve before spawning: earlier workers may already own
+                // the entire cap. Unbounded searches need no reservation.
+                let budget = if self.max_attempts == 0 {
+                    0
+                } else {
+                    let first = self.reserve(shared.batch);
+                    if first == 0 {
+                        break;
+                    }
+                    first
+                };
+                match thread::Builder::new()
+                    .spawn_scoped(scope, move || self.worker(shared, budget))
+                {
                     Ok(handle) => handles.push(handle),
                     Err(error) => {
                         // Running workers see the flag and stop.
@@ -346,7 +360,7 @@ impl Searcher {
     }
 
     /// Port of `searcher.worker`. The per-candidate loop allocates nothing.
-    fn worker(&self, shared: &Shared<'_>) {
+    fn worker(&self, shared: &Shared<'_>, mut budget: u64) {
         let mut attempts = WorkerAttempts {
             pending: 0,
             total: &self.attempts,
@@ -359,7 +373,6 @@ impl Searcher {
                 return;
             }
         };
-        let mut budget: u64 = 0;
         loop {
             // One Acquire load per candidate; no clock read.
             if shared.stop.is_stopped() {
@@ -678,6 +691,43 @@ mod tests {
             warning.map(|w| w.to_string()),
             Some("secure random source failed: unexpected EOF".into())
         );
+    }
+
+    #[test]
+    fn stop_during_a_segment_refill_counts_only_completed_candidates() {
+        for fail in [false, true] {
+            let stop = StopSignal::new();
+            let calls = AtomicU32::new(0);
+            let source = FromFn(|buf: &mut [u8]| {
+                match calls.fetch_add(1, Ordering::Relaxed) {
+                    0 => assert_eq!(buf.len(), 64),
+                    1 => {
+                        // Three attempts left in the reservation.
+                        assert_eq!(buf.len(), 3 * 32);
+                        stop.cancel();
+                        if fail {
+                            buf[0] = 1;
+                            return Err(EntropyError::new("partial refill"));
+                        }
+                    }
+                    _ => panic!("read past cancellation"),
+                }
+                buf.fill(42);
+                Ok(())
+            });
+            let searcher = Searcher::new(4, Mode::Segmented { length: 100 }, None);
+            let result = searcher.run(1, &stop, None, &source);
+            if fail {
+                assert!(matches!(
+                    result,
+                    SearchOutcome::Failed(SearchError::Entropy(_))
+                ));
+                assert_eq!(searcher.attempts(), 1);
+            } else {
+                assert!(matches!(result, SearchOutcome::Cancelled));
+                assert_eq!(searcher.attempts(), 2);
+            }
+        }
     }
 
     // Go: TestAttemptLimitIsExactAndKeepsWinner, TestAttemptBatchesDrainExactlyAcrossWorkers
