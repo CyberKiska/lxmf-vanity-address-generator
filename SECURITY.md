@@ -17,8 +17,8 @@ Provide a public test vector or a freshly generated disposable identity instead.
 Older releases and untested reference versions do not have a compatibility guarantee.
 
 Go v1 is maintained throughout the migration and for 12 months after the first
-stable Rust release, until 2027-12-31. Go v1 patch releases are made from the
-`release/v1` branch, built, tested and attested like v2 releases, and never marked
+stable Rust release, until 2027-12-31. The Go v1 sources live only on the
+`release/v1` branch, which has its own CI; Go v1 patch releases are made from it, built, tested and attested like v2 releases, and never marked
 "Latest" on GitHub. Backports to v1 are limited to:
 
 - security fixes;

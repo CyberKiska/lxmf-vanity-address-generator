@@ -93,9 +93,7 @@ class WorkflowPolicyTests(unittest.TestCase):
 
     def test_every_release_binary_is_built_uploaded_executed_and_attested(self):
         jobs = self.workflows["build-binaries"]["jobs"]
-        makefile = Path(__file__).with_name("Makefile").read_text()
-        targets = next(line.split(":=")[1].split() for line in makefile.splitlines()
-                       if line.startswith("TARGETS :="))
+        targets = [f"{p['goos']}/{p['goarch']}" for p in jobs["rust-build"]["strategy"]["matrix"]["platform"]]
         native = jobs["smoke"]["strategy"]["matrix"]["include"]
         self.assertCountEqual(targets, [f"{m['goos']}/{m['goarch']}" for m in native])
         self.assertEqual([m["goarch"] for m in native if m["goos"] == "darwin"], ["arm64"])
@@ -110,7 +108,7 @@ class WorkflowPolicyTests(unittest.TestCase):
         workflow = self.workflows["build-binaries"]
         text = (Path(__file__).parent / ".github/workflows/build-binaries.yml").read_text(encoding="utf-8")
         for forbidden in ("upload-binary", "build-all", "make build", "go build", "go version -m",
-                          "govulncheck -mode=binary", "rust-candidate"):
+                          "govulncheck", "rust-candidate", "setup-go", "go test", "make ", "GOTOOLCHAIN"):
             self.assertNotIn(forbidden, text)
         self.assertFalse((Path(__file__).parent / ".github/actions/upload-binary").exists())
         uploads = [s for s in workflow["jobs"]["build"]["steps"] if "upload-artifact" in s.get("uses", "")]
@@ -754,30 +752,11 @@ class WorkflowPolicyTests(unittest.TestCase):
                 if passes:
                     self.assertEqual(saved.read_bytes(), data)
 
-    def test_core_and_interop_gates_fail_closed(self):
-        steps = self.workflows["reference-compat"]["jobs"]["reference"]["steps"]
-        script = next(s["run"] for s in steps if s.get("name", "").startswith("Mandatory core"))
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / ".venv/bin").mkdir(parents=True)
-            reference = root / ".venv/bin/python"
-            reference.write_text("#!/bin/sh\ncase \"$*\" in *'--checks core'*) exit \"$CORE_CODE\";; "
-                                 "*) exit \"$INTEROP_CODE\";; esac\n", newline="\n")
-            reference.chmod(0o700)
-            for core, interop, passes in ((0, 0, True), (0, 3, True), (1, 0, False),
-                                          (2, 0, False), (3, 0, False), (0, 1, False),
-                                          (0, 2, False), (0, 4, False)):
-                env = dict(os.environ, CORE_CODE=str(core), INTEROP_CODE=str(interop),
-                           GITHUB_STEP_SUMMARY="summary")
-                result = subprocess.run([BASH, "-c", 'export PATH="$PWD:$PATH"\n' + script], cwd=root, env=env,
-                                        capture_output=True, timeout=10)
-                self.assertEqual(result.returncode == 0, passes, (core, interop, result.stderr))
-
     def compat_step(self, name):
         return next(s for s in self.workflows["reference-compat"]["jobs"]["reference"]["steps"]
                     if s.get("name", "").startswith(name))
 
-    def test_reference_checks_are_read_only_pinned_secretless_and_cover_both_candidates(self):
+    def test_reference_checks_are_read_only_pinned_secretless_and_rust_only(self):
         workflow = self.workflows["reference-compat"]
         self.assertEqual(workflow["permissions"], {"contents": "read"})
         self.assertEqual(set(workflow["jobs"]), {"reference"})
@@ -789,20 +768,18 @@ class WorkflowPolicyTests(unittest.TestCase):
         for step in job["steps"]:
             self.assertRegex(step.get("uses", "x/y@" + "0" * 40), r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
         self.assertIs(job["steps"][0]["with"]["persist-credentials"], False)
-        # A call defaults to Rust; no input (schedule, manual run) means both candidates.
+        # Go v1 is checked on the release/v1 branch; main has no Go sources to build.
         on = workflow.get("on") or workflow["true"]
-        self.assertEqual(on["workflow_call"]["inputs"]["candidate"]["default"], "rust")
-        self.assertIn("""|| '["rust","go"]'""", job["strategy"]["matrix"]["candidate"])
+        self.assertEqual(set(on["workflow_call"]["inputs"]), {"use_release_binary"})
+        self.assertNotIn("strategy", job)
+        text = (Path(__file__).parent / ".github/workflows/reference-compat.yml").read_text(encoding="utf-8")
+        for forbidden in ("setup-go", "GOTOOLCHAIN", "make ", "matrix.", "candidate =="):
+            self.assertNotIn(forbidden, text)
         jobs = self.workflows["build-binaries"]["jobs"]
         self.assertEqual(jobs["compatibility"], {"needs": "rust-build", "uses": "./.github/workflows/reference-compat.yml",
-                                                 "with": {"use_release_binary": True, "candidate": "rust"},
+                                                 "with": {"use_release_binary": True},
                                                  "permissions": {"contents": "read"}})
         self.assertIn("compatibility", jobs["attest"]["needs"])
-        # The Go v1 leg stays until its support ends on 2027-12-31, always built from source.
-        go = self.compat_step("Build the Go v1 reference-check binary")
-        self.assertEqual(go["if"], "matrix.candidate == 'go'")
-        self.assertIn("make build BINARY=lxmf-vanity-linux-amd64", go["run"])
-        self.assertIn("2027-12-31", (Path(__file__).parent / ".github/workflows/reference-compat.yml").read_text())
         downloads = [s for s in job["steps"] if s.get("uses", "").startswith("actions/download-artifact@")]
         self.assertEqual(len(downloads), 1)
         # The Rust candidate is the called run's bundle, or is built here, before upstream code is installed.
@@ -810,12 +787,12 @@ class WorkflowPolicyTests(unittest.TestCase):
         channel = tomllib.loads((Path(__file__).parent / "rust/rust-toolchain.toml").read_text())["toolchain"]
         self.assertEqual(build["env"], {"RUSTUP_TOOLCHAIN": channel["channel"]})
         self.assertIn("cargo build --release --locked -p lxmf-vanity-cli", build["run"])
-        self.assertEqual(build["if"], "matrix.candidate == 'rust' && !inputs.use_release_binary")
+        self.assertEqual(build["if"], "${{ !inputs.use_release_binary }}")
         download, = downloads
         self.assertEqual(download["with"], {"name": "lxmf-vanity-linux-amd64", "path": "artifact"})
         verify = self.compat_step("Verify the Rust candidate's digest")
         self.assertEqual(download["if"], verify["if"])
-        self.assertEqual(verify["if"], "matrix.candidate == 'rust' && inputs.use_release_binary")
+        self.assertEqual(verify["if"], "inputs.use_release_binary")
         install = self.compat_step("Install exact selected wheels")
         order = [job["steps"].index(s) for s in (build, download, verify, install,
                                                  self.compat_step("Rust candidate, every check"))]
@@ -842,7 +819,7 @@ class WorkflowPolicyTests(unittest.TestCase):
 
     def test_rust_candidate_checks_run_everything_with_both_providers_and_fail_closed(self):
         step = self.compat_step("Rust candidate, every check")
-        self.assertEqual(step["if"], "matrix.candidate == 'rust'")
+        self.assertNotIn("if", step)
         if subprocess.run([BASH, "-c", "command -v sha256sum"], capture_output=True).returncode:
             self.skipTest("requires sha256sum")
         for failing, code in ((None, 0), ("pyca", 1), ("pyca", 3), ("internal", 1), ("internal", 3)):

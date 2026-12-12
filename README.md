@@ -323,9 +323,11 @@ python3 scripts/rust_inventory.py --check   # third-party inventory and license 
 python3 -I conformance/run.py --binary rust/target/release/lxmf-vanity
 ```
 
-The Go v1 sources stay in the repository root while Go v1 is supported; the
-Makefile (`make test`, `make lint`, `make build`) builds and tests them. Go v1
-changes and releases are made on the `release/v1` branch.
+The Go v1 sources are not on `main`: they live on the `release/v1` branch, with
+their own CI, where Go v1 changes and releases are made. The root `go.mod` stays
+on `main` on purpose, with no Go sources: its module path has no `/v2` suffix,
+so Go's resolver treats the v2 tags as invalid and `go install …@latest` keeps
+resolving to the newest v1 release. `build_test.py` guards it.
 
 In **Actions → Build binaries → a successful run → Artifacts**, download the
 bundle for Linux or Windows (amd64/arm64) or macOS (arm64). Bundles include checksums,
@@ -361,7 +363,8 @@ Go v1 binaries stay on the Releases page with the same bundle names, and are
 verified the same way; v1 patch releases are not marked "Latest", which stays on
 version 2. The 64-byte identity file format is the same in both versions.
 
-Install from source with Go 1.26.11 or later (releases use Go 1.27.4):
+The Go sources are on the `release/v1` branch and in the v1 tags. Install from
+source with Go 1.26.11 or later (releases use Go 1.27.4):
 
 ```bash
 go install github.com/CyberKiska/lxmf-vanity-address-generator@v1.0.0

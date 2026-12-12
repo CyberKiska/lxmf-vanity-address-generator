@@ -12,7 +12,6 @@ lxmf-vanity-darwin-*
 # Test files
 identity
 identity.*
-!identity.go
 !rust/core/src/identity.rs
 test_identity*
 

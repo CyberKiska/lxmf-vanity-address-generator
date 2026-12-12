@@ -15,13 +15,8 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  GOTOOLCHAIN: local
-  GOVULNCHECK_VERSION: v1.8.0
-
 jobs:
-  # Version, and the Go v1 source checks that stay here until Go v1 support ends on 2027-12-31.
-  # Go binaries are built, attested and released only from the release/v1 branch.
+  # Version and release notes. Go v1 is built, tested and released only from the release/v1 branch.
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -51,24 +46,6 @@ jobs:
             version="main-${COMMIT:0:12}"
           fi
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        env:
-          GOTOOLCHAIN: auto
-        with:
-          go-version-file: go.mod
-          cache: false
-      - name: Vet release targets and run race and fuzz checks
-        run: |
-          set -euo pipefail
-          test "$(go env GOVERSION)" = "$(awk '$1 == "toolchain" {print $2}' go.mod)"
-          make lint
-          go test -race -count=1 ./...
-          make fuzz
-      - name: Install the pinned scanner and check the source
-        run: |
-          set -euo pipefail
-          go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
-          govulncheck ./...
       # The release notes are the deviation register, verbatim. The release job does not check out.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -651,7 +628,6 @@ jobs:
     uses: ./.github/workflows/reference-compat.yml
     with:
       use_release_binary: true
-      candidate: rust
     permissions:
       contents: read
 

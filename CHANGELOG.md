@@ -2,6 +2,13 @@
 
 All notable user-visible changes are recorded here.
 
+## Unreleased
+
+### Changed
+
+- The Go v1 sources and the Makefile are removed from `main`. Go v1 is developed, tested and released only from the `release/v1` branch until 2027-12-31; install it with `go install github.com/CyberKiska/lxmf-vanity-address-generator@v1.0.0` (or the newest v1 patch). The root `go.mod` stays so that `@latest` keeps resolving to v1.
+- CI on `main` no longer runs Go lint, race, fuzz or govulncheck, or the Go leg of the reference checks; `release/v1` runs them.
+
 ## v2.0.0
 
 Version 2 is a rewrite of the tool in Rust. It keeps the identity file format,
