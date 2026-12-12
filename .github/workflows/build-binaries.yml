@@ -541,14 +541,16 @@ jobs:
                            f"lxmf-vanity{suffix}"), binary)
           digest = hashlib.sha256(binary.read_bytes()).hexdigest()
           (bundle / f"{name}.sha256").write_bytes(f"{digest}  {name}\n".encode())
-          (bundle / "LICENSE").write_bytes(lf("../LICENSE"))
-          (bundle / "THIRD_PARTY_LICENSES.txt").write_bytes(lf("THIRD_PARTY_LICENSES.txt"))
+          # Every file starts with the binary's name: several bundles unpacked into one folder, or
+          # merged into one release, never overwrite each other's notices.
+          (bundle / f"{name}.LICENSE").write_bytes(lf("../LICENSE"))
+          (bundle / f"{name}.THIRD_PARTY_LICENSES.txt").write_bytes(lf("THIRD_PARTY_LICENSES.txt"))
 
           # The standard library and musl are not Cargo packages; their notices come from the toolchain.
           sysroot = Path(run("rustc", "--print", "sysroot"))
           documents = sysroot / "share/doc/rust"
-          shutil.copy(documents / "COPYRIGHT-library.html", bundle / "RUST_STD_COPYRIGHT.html")
-          (bundle / "RUST_STD_LICENSES.txt").write_bytes(b"".join(
+          shutil.copy(documents / "COPYRIGHT-library.html", bundle / f"{name}.RUST_STD_COPYRIGHT.html")
+          (bundle / f"{name}.RUST_STD_LICENSES.txt").write_bytes(b"".join(
               f"{'=' * 80}\n{license}\n{'-' * 80}\n\n".encode() + lf(documents / f"licenses/{license}.txt") + b"\n"
               for license in ("MIT", "Apache-2.0", "LLVM-exception", "Unicode-3.0", "BSD-2-Clause")))
           tools = []
@@ -561,7 +563,7 @@ jobs:
               start = terms.find("Permission is hereby granted")
               if not owner or not math or start < 0:
                   sys.exit("the toolchain's documents no longer state musl's copyright; review the notice")
-              (bundle / "MUSL_NOTICE.txt").write_bytes((
+              (bundle / f"{name}.MUSL_NOTICE.txt").write_bytes((
                   "The Linux binaries of lxmf-vanity are statically linked with musl libc\n"
                   "(https://musl.libc.org/), as distributed with the Rust toolchain. musl is\n"
                   "licensed under the MIT license. Copyright line and notes as quoted in the Rust\n"

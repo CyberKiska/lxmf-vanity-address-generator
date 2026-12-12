@@ -523,11 +523,13 @@ class WorkflowPolicyTests(unittest.TestCase):
                     continue
                 name = f"lxmf-vanity-{target_os}-amd64{suffix}"
                 bundle = root / "bundle"
-                expected = {name, f"{name}.sha256", f"{name}.build-info.txt", "LICENSE", "THIRD_PARTY_LICENSES.txt",
-                            "RUST_STD_COPYRIGHT.html", "RUST_STD_LICENSES.txt"}
+                # Every file starts with the binary's name, so bundles unpacked together never collide.
+                expected = {name, *(f"{name}.{file}" for file in (
+                    "sha256", "build-info.txt", "LICENSE", "THIRD_PARTY_LICENSES.txt", "RUST_STD_COPYRIGHT.html",
+                    "RUST_STD_LICENSES.txt"))}
                 if target_os == "linux":
-                    expected.add("MUSL_NOTICE.txt")
-                    notice = (bundle / "MUSL_NOTICE.txt").read_text(encoding="utf-8")
+                    expected.add(f"{name}.MUSL_NOTICE.txt")
+                    notice = (bundle / f"{name}.MUSL_NOTICE.txt").read_text(encoding="utf-8")
                     for text in ("Copyright © 2005-2020 Rich Felker, et al.", "Permission is hereby granted",
                                  "extremely permissive terms."):
                         self.assertIn(text, notice)
@@ -535,10 +537,10 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertEqual({p.name for p in bundle.iterdir()}, expected)
                 digest = hashlib.sha256(b"binary bytes").hexdigest()
                 self.assertEqual((bundle / f"{name}.sha256").read_bytes(), f"{digest}  {name}\n".encode())
-                self.assertEqual((bundle / "LICENSE").read_bytes(), b"license\n")
-                self.assertEqual((bundle / "THIRD_PARTY_LICENSES.txt").read_bytes(), b"third party\n")
-                self.assertEqual((bundle / "RUST_STD_COPYRIGHT.html").read_bytes(), b"std notices\n")
-                self.assertIn("LLVM-exception terms", (bundle / "RUST_STD_LICENSES.txt").read_text())
+                self.assertEqual((bundle / f"{name}.LICENSE").read_bytes(), b"license\n")
+                self.assertEqual((bundle / f"{name}.THIRD_PARTY_LICENSES.txt").read_bytes(), b"third party\n")
+                self.assertEqual((bundle / f"{name}.RUST_STD_COPYRIGHT.html").read_bytes(), b"std notices\n")
+                self.assertIn("LLVM-exception terms", (bundle / f"{name}.RUST_STD_LICENSES.txt").read_text())
                 information = (bundle / f"{name}.build-info.txt").read_text(encoding="utf-8")
                 for fact in (digest, "0123abc", "v9.9.9", "rustc 1.0", triple, "--flag-used", '"the-linker"',
                              "Cargo.lock sha256: " + hashlib.sha256(b"lock\n").hexdigest(),

@@ -13,8 +13,9 @@ licenses: Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, MIT, Unicode-3.0, Zlib. T
 
 The Rust standard library and the C runtime that the toolchain links are not Cargo
 packages and are not listed here. Each release bundle carries the standard library's
-notices from the pinned toolchain (`RUST_STD_COPYRIGHT.html`, `RUST_STD_LICENSES.txt`),
-and the Linux bundles also `MUSL_NOTICE.txt` for the statically linked musl libc. No
+notices from the pinned toolchain (`<binary>.RUST_STD_COPYRIGHT.html`,
+`<binary>.RUST_STD_LICENSES.txt`), and the Linux bundles also `<binary>.MUSL_NOTICE.txt`
+for the statically linked musl libc; `<binary>` is the bundle's executable name. No
 separate notice is included for the Microsoft C runtime in the Windows binaries.
 
 ## Packages
