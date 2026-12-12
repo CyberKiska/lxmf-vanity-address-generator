@@ -41,7 +41,7 @@ Not secret-dependent, and so not required to be constant time:
 ### When
 
 - Every Rust toolchain change (`rust-toolchain.toml`).
-- Every change in `Cargo.lock` of `curve25519-dalek`, `x25519-dalek`, `ed25519-dalek`, `sha2`,
+- Every change to the version or enabled features of `curve25519-dalek`, `x25519-dalek`, `ed25519-dalek`, `sha2`,
   `digest`, `block-buffer`, `hybrid-array`, `subtle` or `zeroize`.
 - Every change to `core/src/identity.rs`, `core/src/generator.rs`, `cli/src/encode.rs`,
   `cli/src/sidecar.rs`, the release profile, `RUSTFLAGS` or a target CPU setting.
@@ -110,10 +110,16 @@ governor and disable turbo if possible. Do not run it in a virtual machine, unde
 shared CI runner. From `rust/`:
 
 ```bash
-cargo run --release --locked -p lxmf-vanity-ct-timing
+cargo tree --locked -p lxmf-vanity-cli -p lxmf-vanity-ct-timing -e features -i subtle
+cargo build --release --locked -p lxmf-vanity-cli -p lxmf-vanity-ct-timing
+./target/release/ct_timing
 ```
 
-It takes under a minute. It times X25519 base multiplication, Ed25519 key generation and the export
+Check that the tree includes `core_hint_black_box`. Build both packages in one invocation so
+Cargo unifies their dependency features. Running the timing package alone with `cargo run -p`
+would select the default barrier through the transitive dependencies.
+
+The tool times X25519 base multiplication, Ed25519 key generation and the export
 encoders on a fixed input against random inputs (10^6 measurements each) and reports Welch's `|t|`.
 It fails above 10, and also fails if its deliberately leaky control is *not* detected. Run it three
 times. A failure that repeats is a finding to investigate; one that does not repeat is noise, but
