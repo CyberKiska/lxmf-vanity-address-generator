@@ -45,3 +45,7 @@ VALIDATION.md
 
 # Rust build output
 rust/target/
+
+# Vendored crates and the matching Cargo configuration (release builds)
+rust/vendor/
+rust/.cargo/
