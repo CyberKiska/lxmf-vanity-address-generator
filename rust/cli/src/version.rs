@@ -125,7 +125,7 @@ mod tests {
     #[test]
     fn default_version_is_the_package_version() {
         if option_env!("LXMF_VANITY_VERSION").is_none() {
-            assert_eq!(version_string(), "2.0.0-dev");
+            assert_eq!(version_string(), "2.0.0");
         }
     }
 
