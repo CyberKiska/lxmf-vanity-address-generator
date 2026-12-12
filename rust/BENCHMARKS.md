@@ -55,10 +55,18 @@ especially at 16 workers. No x86, Windows or Linux rate is inferred.
 | independent | A | 16 | 541,975 | 633,757 | 1.145 | 1.060–1.250 | 1.145 |
 | independent | B | 16 | 553,270 | 624,408 | 1.151 | 1.074–1.192 | 1.150 |
 
-Across these short comparisons paired medians rose 14–19%. The wide range in
-the independent single-worker B runs (baseline 25,537–49,894/s, candidate
-29,871–58,494/s) merits a longer repeat on an idle machine. The intervals
+Across these short comparisons paired medians rose 14–19%. The intervals
 describe these eight pairs only. No cell establishes a 20% improvement.
+
+The independent single-worker B runs varied considerably (baseline
+25,537–49,894/s, candidate 29,871–58,494/s). A separate repeat of just this
+cell with the same binaries, 252,369 attempts per run, one discarded pair,
+ten alternating pairs and a 0.3 s pause gave **50,420 → 57,690/s**, a paired
+ratio of **1.145** (95% CI 1.138–1.152). The baseline calibration targeted
+five seconds. To repeat with the same cap, call `measure` in
+`scripts/bench_compare.py` with workload `"B"`, mode `"independent"`, one
+worker and `n=252369` for each binary. Keep these pairs separate from the
+short runs above.
 
 ### Small attempt caps
 
