@@ -157,7 +157,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lxmf-vanity-cli"
-version = "2.0.0-dev"
+version = "2.0.0"
 dependencies = [
  "getrandom",
  "lxmf-vanity-core",
@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "lxmf-vanity-core"
-version = "2.0.0-dev"
+version = "2.0.0"
 dependencies = [
  "ed25519-dalek",
  "sha2",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "lxmf-vanity-ct-timing"
-version = "2.0.0-dev"
+version = "2.0.0"
 dependencies = [
  "ed25519-dalek",
  "getrandom",
@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "lxmf-vanity-platform"
-version = "2.0.0-dev"
+version = "2.0.0"
 dependencies = [
  "rustix",
  "signal-hook",

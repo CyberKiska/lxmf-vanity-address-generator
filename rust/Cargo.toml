@@ -5,7 +5,7 @@ members = ["core", "cli", "platform", "tools/ct_timing"]
 default-members = ["core", "cli", "platform"]
 
 [workspace.package]
-version = "2.0.0-dev"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false

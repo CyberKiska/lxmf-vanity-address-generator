@@ -20,6 +20,8 @@ env:
   GOVULNCHECK_VERSION: v1.8.0
 
 jobs:
+  # Version, and the Go v1 source checks that stay here until Go v1 support ends on 2027-12-31.
+  # Go binaries are built, attested and released only from the release/v1 branch.
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -39,8 +41,9 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$REF_TYPE" = tag ]; then
-            if [[ ! "$REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]]; then
-              echo 'Invalid release tag: expected vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N'
+            # Go v1 releases come only from the release/v1 branch, so this workflow refuses v0 and v1.
+            if [[ ! "$REF_NAME" =~ ^v([2-9]|[1-9][0-9]+)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]]; then
+              echo 'Invalid release tag: expected vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N with MAJOR 2 or later'
               exit 1
             fi
             version="$REF_NAME"
@@ -66,155 +69,13 @@ jobs:
           set -euo pipefail
           go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
           govulncheck ./...
-      - name: Build all release binaries
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: make build-all
-      - uses: ./.github/actions/upload-binary
-        with:
-          binary: lxmf-vanity-linux-amd64
-      - uses: ./.github/actions/upload-binary
-        with:
-          binary: lxmf-vanity-linux-arm64
-      - uses: ./.github/actions/upload-binary
-        with:
-          binary: lxmf-vanity-darwin-arm64
-      - uses: ./.github/actions/upload-binary
-        with:
-          binary: lxmf-vanity-windows-amd64.exe
-      - uses: ./.github/actions/upload-binary
-        with:
-          binary: lxmf-vanity-windows-arm64.exe
-
-  compatibility:
-    needs: build
-    uses: ./.github/workflows/reference-compat.yml
-    with:
-      use_release_binary: true
-      candidate: go
-    permissions:
-      contents: read
-
-  smoke:
-    name: Native checks (${{ matrix.goos }}/${{ matrix.goarch }})
-    needs: build
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {goos: linux, goarch: amd64, runner: ubuntu-latest, platform_tests: true}
-          - {goos: linux, goarch: arm64, runner: ubuntu-24.04-arm}
-          - {goos: darwin, goarch: arm64, runner: macos-15, platform_tests: true}
-          - {goos: windows, goarch: amd64, runner: windows-latest, platform_tests: true}
-          - {goos: windows, goarch: arm64, runner: windows-11-arm}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        if: matrix.platform_tests
-        env:
-          GOTOOLCHAIN: auto
-        with:
-          go-version-file: go.mod
-          cache: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: '3.14'
-      - name: Verify release toolchain
-        if: matrix.platform_tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(go env GOVERSION)" = "$(awk '$1 == "toolchain" {print $2}' go.mod | tr -d '\r')"
-      - name: Native Go tests
-        if: matrix.platform_tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! go test -count=1 ./... 2>&1 | tee go-tests.log; then
-            awk '/--- FAIL: / || /^[[:space:]]*[[:alnum:]_]+_test\.go:[0-9]+:/ {print "::error::" $0}' go-tests.log
-            exit 1
-          fi
-      - name: Python tooling tests
-        if: matrix.platform_tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! python -m unittest discover -p '*_test.py' 2>&1 | tee python-tests.log; then
-            awk '/^(FAIL|ERROR): / || /^(AssertionError|[A-Za-z.]*Error): / {print "::error::" $0}' python-tests.log
-            exit 1
-          fi
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: lxmf-vanity-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: artifact
-      - name: Verify digests and execute the downloaded artifact (never rebuild)
-        id: verify
-        env:
-          TARGET_OS: ${{ matrix.goos }}
-          TARGET_ARCH: ${{ matrix.goarch }}
-          EXPECTED_VERSION: ${{ needs.build.outputs.version }}
-        run: python scripts/smoke_artifact.py --directory artifact
-      - name: FIPS-only mode has the expected graceful failure
-        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
-        shell: bash
-        run: |
-          set -euo pipefail
-          status=0
-          GODEBUG=fips140=only artifact/lxmf-vanity-linux-amd64 --prefix 0 --workers 1 --dry-run >fips-only.log 2>&1 || status=$?
-          test "$status" -eq 1
-          grep -Fq 'X25519 public-key derivation unavailable' fips-only.log
-          if grep -Eq 'panic:|fatal error:' fips-only.log; then cat fips-only.log; exit 1; fi
-          GODEBUG=fips140=only artifact/lxmf-vanity-linux-amd64 --version
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        if: matrix.goos == 'darwin'
-        with:
-          name: lxmf-vanity-linux-amd64
-          path: original
-      - name: Compare a different-host-OS build with the immutable artifact
-        if: matrix.goos == 'darwin'
-        env:
-          GOOS: linux
-          GOARCH: amd64
-          CGO_ENABLED: '0'
-          VERSION: ${{ needs.build.outputs.version }}
-        run: |
-          set -euo pipefail
-          make build BINARY=rebuilt
-          cmp original/lxmf-vanity-linux-amd64 rebuilt
-      # The conformance steps execute only the digest-verified artifact and repository Python.
-      - name: Conformance suite (all cases except slow)
-        if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
-        shell: bash
-        env:
-          BINARY: artifact/lxmf-vanity-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.goos == 'windows' && '.exe' || '' }}
-          REPORT: conformance-${{ matrix.goos }}-${{ matrix.goarch }}.json
-        run: python -I conformance/run.py --binary "$BINARY" --exclude-tag slow --report "$REPORT"
-      - name: Conformance suite (slow cases, one retry)
-        if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
-        shell: bash
-        env:
-          BINARY: artifact/lxmf-vanity-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.goos == 'windows' && '.exe' || '' }}
-          REPORT_PREFIX: conformance-slow-${{ matrix.goos }}-${{ matrix.goarch }}
-        run: |
-          set -euo pipefail
-          for attempt in 1 2; do
-            if python -I conformance/run.py --binary "$BINARY" --tag slow --report "$REPORT_PREFIX-attempt-$attempt.json"; then
-              exit 0
-            fi
-            echo "::warning::Slow conformance cases failed on attempt $attempt of 2."
-          done
-          exit 1
+      # The release notes are the deviation register, verbatim. The release job does not check out.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() }}
         with:
-          name: conformance-${{ matrix.goos }}-${{ matrix.goarch }}
-          if-no-files-found: ignore
-          path: conformance-*.json
-          retention-days: 30
+          name: release-notes
+          if-no-files-found: error
+          path: rust/DEVIATIONS.md
+          retention-days: 60
 
   pinned-reference:
     name: Pinned v1 reference (${{ matrix.goos }}/${{ matrix.goarch }})
@@ -320,9 +181,7 @@ jobs:
           path: conformance-pinned-*.json
           retention-days: 30
 
-  # The Rust release candidates (v2). They are built, checked and attested next to the Go
-  # artifacts, which stay the published ones. Their bundle names never match "lxmf-vanity-*".
-  # RustSec advisories for this very commit; both attest jobs wait for it. Same steps as rust.yml.
+  # RustSec advisories for this very commit; attestation waits for it. Same steps as rust.yml.
   advisories:
     name: Rust advisories for this commit
     runs-on: ubuntu-latest
@@ -372,8 +231,9 @@ jobs:
           done
           exit "$status"
 
-  # Each target is built twice, on two fresh runners. Only the "candidate" copy is checked,
-  # executed and attested; "rebuild" exists to compare bytes.
+  # Each target is built twice, on two fresh runners. Only the "release" copy is checked,
+  # executed, attested and published; "rebuild" exists to compare bytes. Only the release
+  # bundles match "lxmf-vanity-*".
   rust-build:
     name: Rust ${{ matrix.copy }} build (${{ matrix.platform.goos }}/${{ matrix.platform.goarch }})
     needs: build
@@ -384,7 +244,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        copy: [candidate, rebuild]
+        copy: [release, rebuild]
         platform:
           - {goos: linux, goarch: amd64, runner: ubuntu-latest, target: x86_64-unknown-linux-musl}
           - {goos: linux, goarch: arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl}
@@ -541,14 +401,16 @@ jobs:
                            f"lxmf-vanity{suffix}"), binary)
           digest = hashlib.sha256(binary.read_bytes()).hexdigest()
           (bundle / f"{name}.sha256").write_bytes(f"{digest}  {name}\n".encode())
-          (bundle / "LICENSE").write_bytes(lf("../LICENSE"))
-          (bundle / "THIRD_PARTY_LICENSES.txt").write_bytes(lf("THIRD_PARTY_LICENSES.txt"))
+          # Every file starts with the binary's name: several bundles unpacked into one folder, or
+          # merged into one release, never overwrite each other's notices.
+          (bundle / f"{name}.LICENSE").write_bytes(lf("../LICENSE"))
+          (bundle / f"{name}.THIRD_PARTY_LICENSES.txt").write_bytes(lf("THIRD_PARTY_LICENSES.txt"))
 
           # The standard library and musl are not Cargo packages; their notices come from the toolchain.
           sysroot = Path(run("rustc", "--print", "sysroot"))
           documents = sysroot / "share/doc/rust"
-          shutil.copy(documents / "COPYRIGHT-library.html", bundle / "RUST_STD_COPYRIGHT.html")
-          (bundle / "RUST_STD_LICENSES.txt").write_bytes(b"".join(
+          shutil.copy(documents / "COPYRIGHT-library.html", bundle / f"{name}.RUST_STD_COPYRIGHT.html")
+          (bundle / f"{name}.RUST_STD_LICENSES.txt").write_bytes(b"".join(
               f"{'=' * 80}\n{license}\n{'-' * 80}\n\n".encode() + lf(documents / f"licenses/{license}.txt") + b"\n"
               for license in ("MIT", "Apache-2.0", "LLVM-exception", "Unicode-3.0", "BSD-2-Clause")))
           tools = []
@@ -561,7 +423,7 @@ jobs:
               start = terms.find("Permission is hereby granted")
               if not owner or not math or start < 0:
                   sys.exit("the toolchain's documents no longer state musl's copyright; review the notice")
-              (bundle / "MUSL_NOTICE.txt").write_bytes((
+              (bundle / f"{name}.MUSL_NOTICE.txt").write_bytes((
                   "The Linux binaries of lxmf-vanity are statically linked with musl libc\n"
                   "(https://musl.libc.org/), as distributed with the Rust toolchain. musl is\n"
                   "licensed under the MIT license. Copyright line and notes as quoted in the Rust\n"
@@ -595,7 +457,7 @@ jobs:
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rust-${{ matrix.copy }}-lxmf-vanity-${{ matrix.platform.goos }}-${{ matrix.platform.goarch }}
+          name: ${{ matrix.copy == 'release' && 'lxmf-vanity' || 'rebuild-lxmf-vanity' }}-${{ matrix.platform.goos }}-${{ matrix.platform.goarch }}
           if-no-files-found: error
           path: bundle
           retention-days: 60
@@ -612,11 +474,11 @@ jobs:
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: rust-candidate-*
-          path: candidate
+          pattern: lxmf-vanity-*
+          path: release
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: rust-rebuild-*
+          pattern: rebuild-lxmf-vanity-*
           path: rebuild
       - name: Compare the two builds of each target byte for byte
         shell: bash
@@ -626,8 +488,8 @@ jobs:
           for name in linux-amd64 linux-arm64 darwin-arm64 windows-amd64 windows-arm64; do
             file="lxmf-vanity-$name"
             case "$name" in windows-*) file="$file.exe" ;; esac
-            first="candidate/rust-candidate-lxmf-vanity-$name/$file"
-            second="rebuild/rust-rebuild-lxmf-vanity-$name/$file"
+            first="release/lxmf-vanity-$name/$file"
+            second="rebuild/rebuild-lxmf-vanity-$name/$file"
             test -s "$first"
             test -s "$second"
             if cmp -s "$first" "$second"; then
@@ -639,9 +501,9 @@ jobs:
           done
           exit "$status"
 
-  # Executes the downloaded candidate bytes natively and never builds.
-  rust-smoke:
-    name: Rust native checks (${{ matrix.goos }}/${{ matrix.goarch }})
+  # Executes the downloaded release bytes natively and never builds.
+  smoke:
+    name: Native checks (${{ matrix.goos }}/${{ matrix.goarch }})
     needs: [build, rust-build]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -651,10 +513,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {goos: linux, goarch: amd64, runner: ubuntu-latest, target: x86_64-unknown-linux-musl}
+          - {goos: linux, goarch: amd64, runner: ubuntu-latest, target: x86_64-unknown-linux-musl, platform_tests: true}
           - {goos: linux, goarch: arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl}
-          - {goos: darwin, goarch: arm64, runner: macos-15, target: aarch64-apple-darwin}
-          - {goos: windows, goarch: amd64, runner: windows-latest, target: x86_64-pc-windows-msvc}
+          - {goos: darwin, goarch: arm64, runner: macos-15, target: aarch64-apple-darwin, platform_tests: true}
+          - {goos: windows, goarch: amd64, runner: windows-latest, target: x86_64-pc-windows-msvc, platform_tests: true}
           - {goos: windows, goarch: arm64, runner: windows-11-arm, target: aarch64-pc-windows-msvc}
     env:
       TARGET_OS: ${{ matrix.goos }}
@@ -668,9 +530,18 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.14'
+      - name: Python tooling tests
+        if: matrix.platform_tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! python -m unittest discover -p '*_test.py' 2>&1 | tee python-tests.log; then
+            awk '/^(FAIL|ERROR): / || /^(AssertionError|[A-Za-z.]*Error): / {print "::error::" $0}' python-tests.log
+            exit 1
+          fi
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: rust-candidate-lxmf-vanity-${{ matrix.goos }}-${{ matrix.goarch }}
+          name: lxmf-vanity-${{ matrix.goos }}-${{ matrix.goarch }}
           path: artifact
       - name: Verify digests and execute the downloaded artifact (never rebuild)
         id: verify
@@ -774,9 +645,8 @@ jobs:
           path: conformance-rust-*.json
           retention-days: 30
 
-  # The same reference checks on the Rust candidate's bytes. A separate call, so that the Go
-  # attestation and release never wait for a Rust build.
-  rust-compatibility:
+  # The RNS/LXMF reference checks on the Linux x86-64 release bytes.
+  compatibility:
     needs: rust-build
     uses: ./.github/workflows/reference-compat.yml
     with:
@@ -785,9 +655,11 @@ jobs:
     permissions:
       contents: read
 
+  # No checkout, downloaded executable, project script or dependency install: only the
+  # tested bytes are attested.
   attest:
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [build, smoke, compatibility, advisories]
+    needs: [rust-build, rust-reproduce, smoke, compatibility, advisories]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -795,42 +667,9 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      # No checkout, downloaded executable, project script or dependency install.
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: lxmf-vanity-*
-          path: artifacts
-          merge-multiple: true
-      - name: Check immutable artifact bundle digests
-        working-directory: artifacts
-        run: |
-          set -euo pipefail
-          for file in *.sha256; do sha256sum -c "$file"; done
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: |
-            artifacts/lxmf-vanity-linux-amd64
-            artifacts/lxmf-vanity-linux-arm64
-            artifacts/lxmf-vanity-darwin-arm64
-            artifacts/lxmf-vanity-windows-amd64.exe
-            artifacts/lxmf-vanity-windows-arm64.exe
-          create-storage-record: false
-
-  # Same design as attest, for the Rust candidates: nothing is checked out or executed, and
-  # only the tested bytes are attested. They are not published.
-  rust-attest:
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [rust-build, rust-reproduce, rust-smoke, rust-compatibility, advisories]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-    steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: rust-candidate-*
           path: artifacts
       - name: Check immutable artifact bundle digests
         working-directory: artifacts
@@ -841,14 +680,14 @@ jobs:
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: |
-            artifacts/rust-candidate-lxmf-vanity-linux-amd64/lxmf-vanity-linux-amd64
-            artifacts/rust-candidate-lxmf-vanity-linux-arm64/lxmf-vanity-linux-arm64
-            artifacts/rust-candidate-lxmf-vanity-darwin-arm64/lxmf-vanity-darwin-arm64
-            artifacts/rust-candidate-lxmf-vanity-windows-amd64/lxmf-vanity-windows-amd64.exe
-            artifacts/rust-candidate-lxmf-vanity-windows-arm64/lxmf-vanity-windows-arm64.exe
+            artifacts/lxmf-vanity-linux-amd64/lxmf-vanity-linux-amd64
+            artifacts/lxmf-vanity-linux-arm64/lxmf-vanity-linux-arm64
+            artifacts/lxmf-vanity-darwin-arm64/lxmf-vanity-darwin-arm64
+            artifacts/lxmf-vanity-windows-amd64/lxmf-vanity-windows-amd64.exe
+            artifacts/lxmf-vanity-windows-arm64/lxmf-vanity-windows-arm64.exe
           create-storage-record: false
 
-  # Release candidates (v2.0.0-rc.N) are built, checked and attested, never published.
+  # Release candidates (vX.Y.Z-rc.N) are built, checked and attested, never published.
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.')
     needs: [build, attest]
@@ -857,12 +696,17 @@ jobs:
     permissions:
       contents: write
     steps:
-      # Publication consumes this run's smoke-tested, attested bytes only.
+      # Publication consumes this run's smoke-tested, attested bytes only. Every file in a bundle
+      # starts with its binary's name, so merging the five bundles overwrites nothing.
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: lxmf-vanity-*
           path: artifacts
           merge-multiple: true
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-notes
+          path: notes
       - name: Publish the owner-created tag
         env:
           GH_TOKEN: ${{ github.token }}
@@ -872,7 +716,9 @@ jobs:
         working-directory: artifacts
         run: |
           set -euo pipefail
+          test "$(find . -name '*.sha256' | wc -l)" -eq 5
           for file in *.sha256; do sha256sum -c "$file"; done
-          args=(release create "$RELEASE_TAG" --verify-tag --target "$RELEASE_COMMIT" --title "$RELEASE_TAG" --generate-notes)
-          if [[ "$RELEASE_TAG" == *-rc.* ]]; then args+=(--prerelease); fi
-          gh "${args[@]}" ./*
+          test -s ../notes/DEVIATIONS.md
+          # The register comes first; GitHub appends its generated notes. The v2 line stays "Latest".
+          gh release create "$RELEASE_TAG" --verify-tag --target "$RELEASE_COMMIT" --title "$RELEASE_TAG" \
+            --notes-file ../notes/DEVIATIONS.md --generate-notes --latest ./*

@@ -78,7 +78,7 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertIn("attest", jobs["release"]["needs"])
         # A release-candidate tag is attested but not published.
         self.assertIn("!contains(github.ref, '-rc.')", jobs["release"]["if"])
-        self.assertNotIn("-rc.", jobs["attest"]["if"] + jobs["rust-attest"]["if"])
+        self.assertNotIn("-rc.", jobs["attest"]["if"])
         for name in ("attest", "release"):
             job = jobs[name]
             self.assertIn("github.event_name == 'push'", job["if"])
@@ -99,14 +99,24 @@ class WorkflowPolicyTests(unittest.TestCase):
         native = jobs["smoke"]["strategy"]["matrix"]["include"]
         self.assertCountEqual(targets, [f"{m['goos']}/{m['goarch']}" for m in native])
         self.assertEqual([m["goarch"] for m in native if m["goos"] == "darwin"], ["arm64"])
-        files = ["lxmf-vanity-" + t.replace("/", "-") + (".exe" if t.startswith("windows/") else "")
-                 for t in targets]
-        uploads = [s["with"]["binary"] for s in jobs["build"]["steps"]
-                   if s.get("uses") == "./.github/actions/upload-binary"]
-        self.assertCountEqual(files, uploads)
+        bundles = ["lxmf-vanity-" + t.replace("/", "-") for t in targets]
+        files = [b + (".exe" if b.startswith("lxmf-vanity-windows-") else "") for b in bundles]
         attestation = next(s for s in jobs["attest"]["steps"] if s.get("uses", "").startswith("actions/attest@"))
-        self.assertCountEqual(["artifacts/" + name for name in files],
+        self.assertCountEqual([f"artifacts/{b}/{f}" for b, f in zip(bundles, files)],
                               attestation["with"]["subject-path"].split())
+
+    def test_main_never_builds_or_releases_go_binaries(self):
+        # Go v1 binaries are built, attested and released only from the release/v1 branch.
+        workflow = self.workflows["build-binaries"]
+        text = (Path(__file__).parent / ".github/workflows/build-binaries.yml").read_text(encoding="utf-8")
+        for forbidden in ("upload-binary", "build-all", "make build", "go build", "go version -m",
+                          "govulncheck -mode=binary", "rust-candidate"):
+            self.assertNotIn(forbidden, text)
+        self.assertFalse((Path(__file__).parent / ".github/actions/upload-binary").exists())
+        uploads = [s for s in workflow["jobs"]["build"]["steps"] if "upload-artifact" in s.get("uses", "")]
+        self.assertEqual([s["with"]["name"] for s in uploads], ["release-notes"])
+        for name in ("attest", "release"):
+            self.assertNotIn("setup-go", json.dumps(workflow["jobs"][name]))
 
     def test_rust_workflow_is_read_only_pinned_and_runs_on_every_native_runner(self):
         workflow = self.workflows["rust"]
@@ -226,38 +236,75 @@ class WorkflowPolicyTests(unittest.TestCase):
                     self.assertEqual(result.returncode == 0, passes, result.stderr)
                     self.assertEqual((temp / "cargo-deny/cargo-deny").is_file(), passes)
 
-    def test_conformance_steps_run_the_verified_artifact_isolated_on_every_target(self):
-        workflow = self.workflows["build-binaries"]
-        self.assertEqual(workflow["permissions"], {"contents": "read"})
-        job = workflow["jobs"]["smoke"]
-        steps = job["steps"]
-        verify = next(i for i, s in enumerate(steps) if s.get("id") == "verify")
-        self.assertIn("scripts/smoke_artifact.py", steps[verify]["run"])
-        conformance = [(i, s) for i, s in enumerate(steps) if "conformance/run.py" in s.get("run", "")]
-        self.assertEqual(len(conformance), 2)
-        binary = ("artifact/lxmf-vanity-${{ matrix.goos }}-${{ matrix.goarch }}"
-                  "${{ matrix.goos == 'windows' && '.exe' || '' }}")
-        for index, step in conformance:
-            self.assertGreater(index, verify)
-            self.assertEqual(step["shell"], "bash")
-            self.assertEqual(step["env"]["BINARY"], binary)
-            # No matrix condition: the step runs on every entry, and only after a verified artifact.
-            self.assertNotIn("matrix", step["if"])
-            self.assertIn("steps.verify.outcome == 'success'", step["if"])
-            self.assertIn('python -I conformance/run.py --binary "$BINARY"', step["run"])
-            self.assertNotIn("go ", step["run"].replace("go-", ""))
-        full, slow = (step["run"] for _, step in conformance)
-        self.assertIn("--exclude-tag slow", full)
-        self.assertIn("--report", full)
-        self.assertNotIn("--tag slow", full)
-        self.assertIn("--tag slow", slow)
-        self.assertEqual(slow.count("for attempt in 1 2; do"), 1)
-        upload = steps[conformance[-1][0] + 1]
-        self.assertTrue(upload["uses"].startswith("actions/upload-artifact@"))
-        self.assertEqual(upload["with"]["path"], "conformance-*.json")
-        # The release and attestation jobs download "lxmf-vanity-*" bundles; reports must not match.
-        self.assertTrue(upload["with"]["name"].startswith("conformance-"))
-        self.assertNotIn("conformance-", workflow["jobs"]["release"]["steps"][0]["with"]["pattern"])
+    def test_main_accepts_only_v2_or_later_release_tags(self):
+        # A v0 or v1 tag on a main commit must fail before anything is built: Go v1 releases come
+        # only from release/v1, whose own workflow builds the Go binaries.
+        step = next(s for s in self.workflows["build-binaries"]["jobs"]["build"]["steps"] if s.get("id") == "version")
+        for ref_type, name, expected in (
+                ("tag", "v2.0.0", "v2.0.0"), ("tag", "v2.0.0-rc.1", "v2.0.0-rc.1"), ("tag", "v2.10.3", "v2.10.3"),
+                ("tag", "v10.0.0", "v10.0.0"), ("tag", "v1.0.1", None), ("tag", "v1.2.0-rc.1", None),
+                ("tag", "v0.9.0", None), ("tag", "v02.0.0", None), ("tag", "v2.0", None), ("tag", "v2.0.0-beta", None),
+                ("branch", "main", "main-0123456789ab")):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory, "output")
+                result = self.run_script(step["run"], directory, REF_TYPE=ref_type, REF_NAME=name,
+                                         COMMIT="0123456789abcdef", GITHUB_OUTPUT=str(output))
+                self.assertEqual(result.returncode == 0, expected is not None, result.stdout)
+                self.assertEqual(output.read_text() if output.exists() else None,
+                                 expected and f"version={expected}\n")
+
+    def test_release_publishes_the_five_bundles_with_the_register_as_notes(self):
+        jobs = self.workflows["build-binaries"]["jobs"]
+        notes = next(s for s in jobs["build"]["steps"] if s.get("with", {}).get("name") == "release-notes")
+        self.assertEqual((notes["with"]["path"], notes["with"]["if-no-files-found"]), ("rust/DEVIATIONS.md", "error"))
+        job = jobs["release"]
+        self.assertEqual(job["permissions"], {"contents": "write"})
+        self.assertEqual(job["needs"], ["build", "attest"])
+        self.assertEqual(job["steps"][0]["with"], {"pattern": "lxmf-vanity-*", "path": "artifacts",
+                                                   "merge-multiple": True})
+        self.assertEqual(job["steps"][1]["with"], {"name": "release-notes", "path": "notes"})
+        step = job["steps"][-1]
+        self.assertEqual(step["working-directory"], "artifacts")
+        if subprocess.run([BASH, "-c", "command -v sha256sum find"], capture_output=True).returncode:
+            self.skipTest("requires sha256sum and find")
+        files = [f"lxmf-vanity-{n}" + (".exe" if n.startswith("windows") else "") for n in BUNDLES]
+        for broken, passes in ((None, True), ("digest", False), ("missing", False), ("notes", False)):
+            with self.subTest(broken=broken), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "artifacts").mkdir()
+                (root / "notes").mkdir()
+                (root / "notes/DEVIATIONS.md").write_text("" if broken == "notes" else "# Deviation register\n")
+                for index, name in enumerate(files):
+                    (root / "artifacts" / name).write_bytes(name.encode())
+                    (root / "artifacts" / f"{name}.LICENSE").write_bytes(b"license")
+                    digest = "0" * 64 if broken == "digest" and index == 0 else hashlib.sha256(name.encode()).hexdigest()
+                    if not (broken == "missing" and index == 4):
+                        (root / "artifacts" / f"{name}.sha256").write_bytes(f"{digest}  {name}\n".encode())
+                (root / "bin").mkdir()
+                (root / "bin/gh").write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALLS"\n', newline="\n")
+                (root / "bin/gh").chmod(0o700)
+                result = self.run_script('export PATH="$BIN:$PATH"\n' + step["run"], root / "artifacts",
+                                         BIN=str(root / "bin"), CALLS=str(root / "calls"), RELEASE_TAG="v9.9.9",
+                                         RELEASE_COMMIT="0123abc")
+                self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
+                if not passes:
+                    self.assertFalse((root / "calls").exists())
+                    continue
+                call, = (root / "calls").read_text().splitlines()
+                prefix = ("release create v9.9.9 --verify-tag --target 0123abc --title v9.9.9 "
+                          "--notes-file ../notes/DEVIATIONS.md --generate-notes --latest ")
+                self.assertTrue(call.startswith(prefix), call)
+                self.assertEqual(sorted(call.removeprefix(prefix).split()),
+                                 sorted(f"./{p.name}" for p in (root / "artifacts").iterdir()))
+
+    def test_python_tooling_tests_run_on_linux_macos_and_windows(self):
+        job = self.workflows["build-binaries"]["jobs"]["smoke"]
+        tooling = [m["goos"] for m in job["strategy"]["matrix"]["include"] if m.get("platform_tests")]
+        self.assertCountEqual(tooling, ["linux", "darwin", "windows"])
+        step = next(s for s in job["steps"] if s.get("name") == "Python tooling tests")
+        self.assertEqual(step["if"], "matrix.platform_tests")
+        self.assertIn("python -m unittest discover -p '*_test.py'", step["run"])
+        self.assertNotIn("continue-on-error", step)
 
     def test_pinned_reference_job_is_read_only_secretless_and_skips_forks(self):
         workflow = self.workflows["build-binaries"]
@@ -272,8 +319,7 @@ class WorkflowPolicyTests(unittest.TestCase):
         for forbidden in ("secrets.", "token", "actions/cache", "go run", "pull_request_target"):
             self.assertNotIn(forbidden, text)
         self.assertEqual(job["env"]["RELEASE_URL"], "https://github.com/${{ github.repository }}/releases/download")
-        for name in workflow["jobs"].keys() - {"compatibility", "rust-compatibility", "attest", "rust-attest",
-                                               "release"}:
+        for name in workflow["jobs"].keys() - {"compatibility"}:
             for step in workflow["jobs"][name]["steps"]:
                 uses = step.get("uses", "./")
                 self.assertTrue(uses.startswith("./") or re.fullmatch(r"[\w./-]+@[0-9a-f]{40}", uses), uses)
@@ -337,7 +383,7 @@ class WorkflowPolicyTests(unittest.TestCase):
         jobs = self.workflows["build-binaries"]["jobs"]
         channel = tomllib.loads((Path(__file__).parent / "rust/rust-toolchain.toml").read_text())["toolchain"]
         self.assertCountEqual(channel["targets"], RELEASE_TARGETS)
-        for name in ("advisories", "rust-build", "rust-reproduce", "rust-smoke"):
+        for name in ("advisories", "rust-build", "rust-reproduce", "smoke"):
             job = jobs[name]
             with self.subTest(job=name):
                 self.assertEqual(job["permissions"], {"contents": "read"})
@@ -358,12 +404,13 @@ class WorkflowPolicyTests(unittest.TestCase):
     def test_every_rust_target_is_built_twice_executed_and_inspected_on_its_native_runner(self):
         jobs = self.workflows["build-binaries"]["jobs"]
         matrix = jobs["rust-build"]["strategy"]["matrix"]
-        self.assertEqual(matrix["copy"], ["candidate", "rebuild"])
+        self.assertEqual(matrix["copy"], ["release", "rebuild"])
         platforms = matrix["platform"]
         self.assertCountEqual([m["target"] for m in platforms], RELEASE_TARGETS)
         native = [(m["goos"], m["goarch"], m["runner"]) for m in jobs["smoke"]["strategy"]["matrix"]["include"]]
         self.assertEqual([(m["goos"], m["goarch"], m["runner"]) for m in platforms], native)
-        self.assertEqual(jobs["rust-smoke"]["strategy"]["matrix"]["include"], platforms)
+        smoke = jobs["smoke"]["strategy"]["matrix"]["include"]
+        self.assertEqual([{k: v for k, v in m.items() if k != "platform_tests"} for m in smoke], platforms)
         names = [s.get("name", "") for s in jobs["rust-build"]["steps"]]
         order = [next(i for i, name in enumerate(names) if name.startswith(prefix)) for prefix in
                  ("Vendor the locked", "Check the vendored", "Check the third-party", RELEASE_BUILD, "Assemble")]
@@ -374,17 +421,19 @@ class WorkflowPolicyTests(unittest.TestCase):
         upload = jobs["rust-build"]["steps"][-1]
         self.assertTrue(upload["uses"].startswith("actions/upload-artifact@"))
         self.assertEqual((upload["with"]["path"], upload["with"]["if-no-files-found"]), ("bundle", "error"))
+        # The release copy carries the standard bundle name; the rebuild never matches "lxmf-vanity-*".
         self.assertEqual(upload["with"]["name"],
-                         "rust-${{ matrix.copy }}-lxmf-vanity-${{ matrix.platform.goos }}-${{ matrix.platform.goarch }}")
+                         "${{ matrix.copy == 'release' && 'lxmf-vanity' || 'rebuild-lxmf-vanity' }}"
+                         "-${{ matrix.platform.goos }}-${{ matrix.platform.goarch }}")
 
-        steps = jobs["rust-smoke"]["steps"]
+        steps = jobs["smoke"]["steps"]
         download = next(s for s in steps if s.get("uses", "").startswith("actions/download-artifact@"))
-        self.assertEqual(download["with"]["name"], "rust-candidate-lxmf-vanity-${{ matrix.goos }}-${{ matrix.goarch }}")
+        self.assertEqual(download["with"]["name"], "lxmf-vanity-${{ matrix.goos }}-${{ matrix.goarch }}")
         verify = next(i for i, s in enumerate(steps) if s.get("id") == "verify")
         self.assertEqual(steps[verify]["run"], "python scripts/smoke_artifact.py --directory artifact")
-        inspection = self.release_step("rust-smoke", "Inspect the linkage")
+        inspection = self.release_step("smoke", "Inspect the linkage")
         self.assertIn('scripts/inspect_binary.py --target "$TRIPLE" "artifact/', inspection["run"])
-        reference = self.release_step("rust-smoke", "Download the pinned release asset")
+        reference = self.release_step("smoke", "Download the pinned release asset")
         self.assertEqual(reference["run"], self.pinned_step("Download the pinned")["run"])
         conformance = [s for s in steps if "conformance/run.py" in s.get("run", "")]
         self.assertEqual(len(conformance), 4)
@@ -397,9 +446,11 @@ class WorkflowPolicyTests(unittest.TestCase):
             self.assertEqual('--reference "pinned/lxmf-vanity-' in step["run"], differential)
             self.assertEqual("steps.download.outcome == 'success'" in step["if"], differential)
         for step in steps:
-            self.assertNotIn("matrix", step.get("if", ""))
+            if step.get("name") != "Python tooling tests":
+                self.assertNotIn("matrix", step.get("if", ""))
             self.assertNotIn("cargo", step.get("run", ""))
         self.assertTrue(steps[-1]["with"]["name"].startswith("conformance-"))
+        self.assertEqual(steps[-1]["with"]["path"], "conformance-rust-*.json")
 
     def test_release_build_refuses_the_override_and_adds_only_the_allowed_flags(self):
         step = self.release_step("rust-build", RELEASE_BUILD)
@@ -523,11 +574,13 @@ class WorkflowPolicyTests(unittest.TestCase):
                     continue
                 name = f"lxmf-vanity-{target_os}-amd64{suffix}"
                 bundle = root / "bundle"
-                expected = {name, f"{name}.sha256", f"{name}.build-info.txt", "LICENSE", "THIRD_PARTY_LICENSES.txt",
-                            "RUST_STD_COPYRIGHT.html", "RUST_STD_LICENSES.txt"}
+                # Every file starts with the binary's name, so bundles unpacked together never collide.
+                expected = {name, *(f"{name}.{file}" for file in (
+                    "sha256", "build-info.txt", "LICENSE", "THIRD_PARTY_LICENSES.txt", "RUST_STD_COPYRIGHT.html",
+                    "RUST_STD_LICENSES.txt"))}
                 if target_os == "linux":
-                    expected.add("MUSL_NOTICE.txt")
-                    notice = (bundle / "MUSL_NOTICE.txt").read_text(encoding="utf-8")
+                    expected.add(f"{name}.MUSL_NOTICE.txt")
+                    notice = (bundle / f"{name}.MUSL_NOTICE.txt").read_text(encoding="utf-8")
                     for text in ("Copyright © 2005-2020 Rich Felker, et al.", "Permission is hereby granted",
                                  "extremely permissive terms."):
                         self.assertIn(text, notice)
@@ -535,10 +588,10 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertEqual({p.name for p in bundle.iterdir()}, expected)
                 digest = hashlib.sha256(b"binary bytes").hexdigest()
                 self.assertEqual((bundle / f"{name}.sha256").read_bytes(), f"{digest}  {name}\n".encode())
-                self.assertEqual((bundle / "LICENSE").read_bytes(), b"license\n")
-                self.assertEqual((bundle / "THIRD_PARTY_LICENSES.txt").read_bytes(), b"third party\n")
-                self.assertEqual((bundle / "RUST_STD_COPYRIGHT.html").read_bytes(), b"std notices\n")
-                self.assertIn("LLVM-exception terms", (bundle / "RUST_STD_LICENSES.txt").read_text())
+                self.assertEqual((bundle / f"{name}.LICENSE").read_bytes(), b"license\n")
+                self.assertEqual((bundle / f"{name}.THIRD_PARTY_LICENSES.txt").read_bytes(), b"third party\n")
+                self.assertEqual((bundle / f"{name}.RUST_STD_COPYRIGHT.html").read_bytes(), b"std notices\n")
+                self.assertIn("LLVM-exception terms", (bundle / f"{name}.RUST_STD_LICENSES.txt").read_text())
                 information = (bundle / f"{name}.build-info.txt").read_text(encoding="utf-8")
                 for fact in (digest, "0123abc", "v9.9.9", "rustc 1.0", triple, "--flag-used", '"the-linker"',
                              "Cargo.lock sha256: " + hashlib.sha256(b"lock\n").hexdigest(),
@@ -549,7 +602,7 @@ class WorkflowPolicyTests(unittest.TestCase):
     def bundles(self, root, copy, content=b"same"):
         for name in BUNDLES:
             file = f"lxmf-vanity-{name}" + (".exe" if name.startswith("windows") else "")
-            bundle = Path(root, copy, f"rust-{copy}-lxmf-vanity-{name}")
+            bundle = Path(root, copy, ("rebuild-" if copy == "rebuild" else "") + f"lxmf-vanity-{name}")
             bundle.mkdir(parents=True, exist_ok=True)
             (bundle / file).write_bytes(content)
 
@@ -564,25 +617,25 @@ class WorkflowPolicyTests(unittest.TestCase):
             self.assertNotIn("checkout", step.get("uses", ""))
             self.assertNotIn("python", step.get("run", ""))
         self.assertEqual([(s["with"]["pattern"], s["with"]["path"]) for s in job["steps"][:2]],
-                         [("rust-candidate-*", "candidate"), ("rust-rebuild-*", "rebuild")])
+                         [("lxmf-vanity-*", "release"), ("rebuild-lxmf-vanity-*", "rebuild")])
         script = job["steps"][-1]["run"]
         if subprocess.run([BASH, "-c", "command -v sha256sum cmp"], capture_output=True).returncode:
             self.skipTest("requires sha256sum and cmp")
         for changed, passes in ((None, True), ("linux-amd64", False), ("linux-arm64", True),
                                 ("windows-arm64.exe", True)):
             with self.subTest(changed=changed), tempfile.TemporaryDirectory() as directory:
-                self.bundles(directory, "candidate")
+                self.bundles(directory, "release")
                 self.bundles(directory, "rebuild")
                 if changed:
                     bundle = changed.removesuffix(".exe")
-                    Path(directory, f"rebuild/rust-rebuild-lxmf-vanity-{bundle}/lxmf-vanity-{changed}").write_bytes(b"x")
+                    Path(directory, f"rebuild/rebuild-lxmf-vanity-{bundle}/lxmf-vanity-{changed}").write_bytes(b"x")
                 result = self.run_script(script, directory, GITHUB_STEP_SUMMARY="summary")
                 self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
                 summary = Path(directory, "summary").read_text()
                 self.assertEqual(summary.count("\n"), 5)
                 self.assertEqual(summary.count("NOT reproducible"), 1 if changed else 0)
         with tempfile.TemporaryDirectory() as directory:
-            self.bundles(directory, "candidate")
+            self.bundles(directory, "release")
             self.assertNotEqual(self.run_script(script, directory, GITHUB_STEP_SUMMARY="summary").returncode, 0)
 
     def test_attestation_waits_for_every_check_and_the_advisories_of_the_commit(self):
@@ -596,31 +649,31 @@ class WorkflowPolicyTests(unittest.TestCase):
             expected = next(s for s in supply["steps"] if s.get("name", "").startswith(prefix))
             self.assertEqual(self.release_step("advisories", prefix), expected)
         self.assertNotIn("ref", advisories["steps"][0]["with"])
-        for name in ("attest", "rust-attest"):
-            self.assertIn("advisories", jobs[name]["needs"])
         self.assertIn("attest", jobs["release"]["needs"])
 
-        job = jobs["rust-attest"]
-        self.assertCountEqual(job["needs"], ["rust-build", "rust-reproduce", "rust-smoke", "rust-compatibility",
-                                             "advisories"])
-        self.assertEqual(job["if"], jobs["attest"]["if"])
-        self.assertEqual(job["permissions"], jobs["attest"]["permissions"])
+        job = jobs["attest"]
+        self.assertCountEqual(job["needs"], ["rust-build", "rust-reproduce", "smoke", "compatibility", "advisories"])
+        self.assertEqual(job["if"], "github.event_name == 'push' && (github.ref == 'refs/heads/main' || "
+                                    "startsWith(github.ref, 'refs/tags/v'))")
+        self.assertEqual(job["permissions"], {"contents": "read", "id-token": "write", "attestations": "write"})
         for step in job["steps"]:
             for forbidden in ("checkout", "python", "cargo", "go "):
                 self.assertNotIn(forbidden, step.get("uses", "") + step.get("run", ""))
-        self.assertEqual(job["steps"][0]["with"], {"pattern": "rust-candidate-*", "path": "artifacts"})
+        self.assertEqual(job["steps"][0]["with"], {"pattern": "lxmf-vanity-*", "path": "artifacts"})
         attestation = job["steps"][-1]
         self.assertTrue(attestation["uses"].startswith("actions/attest@"))
         files = [f"lxmf-vanity-{n}" + (".exe" if n.startswith("windows") else "") for n in BUNDLES]
         self.assertEqual(attestation["with"]["subject-path"].split(),
-                         [f"artifacts/rust-candidate-lxmf-vanity-{n}/{f}" for n, f in zip(BUNDLES, files)])
-        # The Go jobs and the release never download a Rust bundle.
+                         [f"artifacts/lxmf-vanity-{n}/{f}" for n, f in zip(BUNDLES, files)])
+        # Attestation and release download exactly the five release bundles: never a rebuild, a
+        # report, the release notes or the reference provenance.
+        others = ["release-notes", "reference-provenance", "reference-provenance-go",
+                  *(f"{prefix}-{n}" for n in BUNDLES for prefix in (
+                      "rebuild-lxmf-vanity", "conformance-rust", "conformance-pinned"))]
         for name in ("attest", "release"):
             pattern = jobs[name]["steps"][0]["with"]["pattern"]
-            for bundle in BUNDLES:
-                for copy in ("candidate", "rebuild"):
-                    self.assertFalse(fnmatch.fnmatch(f"rust-{copy}-lxmf-vanity-{bundle}", pattern))
-            self.assertNotIn("rust", json.dumps(jobs[name]["steps"]))
+            self.assertTrue(all(fnmatch.fnmatch(f"lxmf-vanity-{n}", pattern) for n in BUNDLES))
+            self.assertFalse(any(fnmatch.fnmatch(other, pattern) for other in others))
 
         script = job["steps"][1]["run"]
         if subprocess.run([BASH, "-c", "command -v sha256sum find"], capture_output=True).returncode:
@@ -628,7 +681,7 @@ class WorkflowPolicyTests(unittest.TestCase):
         for broken, passes in ((None, True), ("digest", False), ("missing", False)):
             with self.subTest(broken=broken), tempfile.TemporaryDirectory() as directory:
                 for index, name in enumerate(BUNDLES):
-                    bundle = Path(directory, f"rust-candidate-lxmf-vanity-{name}")
+                    bundle = Path(directory, f"lxmf-vanity-{name}")
                     bundle.mkdir()
                     (bundle / name).write_bytes(name.encode())
                     digest = hashlib.sha256(name.encode()).hexdigest()
@@ -736,24 +789,30 @@ class WorkflowPolicyTests(unittest.TestCase):
         for step in job["steps"]:
             self.assertRegex(step.get("uses", "x/y@" + "0" * 40), r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
         self.assertIs(job["steps"][0]["with"]["persist-credentials"], False)
-        # No input (schedule, manual run) means both candidates.
-        self.assertIn("""|| '["go","rust"]'""", job["strategy"]["matrix"]["candidate"])
+        # A call defaults to Rust; no input (schedule, manual run) means both candidates.
+        on = workflow.get("on") or workflow["true"]
+        self.assertEqual(on["workflow_call"]["inputs"]["candidate"]["default"], "rust")
+        self.assertIn("""|| '["rust","go"]'""", job["strategy"]["matrix"]["candidate"])
         jobs = self.workflows["build-binaries"]["jobs"]
-        for name, candidate, needs in (("compatibility", "go", "build"),
-                                       ("rust-compatibility", "rust", "rust-build")):
-            self.assertEqual(jobs[name], {"needs": needs, "uses": "./.github/workflows/reference-compat.yml",
-                                          "with": {"use_release_binary": True, "candidate": candidate},
-                                          "permissions": {"contents": "read"}})
-        self.assertNotIn("rust-compatibility", jobs["attest"]["needs"] + jobs["release"]["needs"])
+        self.assertEqual(jobs["compatibility"], {"needs": "rust-build", "uses": "./.github/workflows/reference-compat.yml",
+                                                 "with": {"use_release_binary": True, "candidate": "rust"},
+                                                 "permissions": {"contents": "read"}})
+        self.assertIn("compatibility", jobs["attest"]["needs"])
+        # The Go v1 leg stays until its support ends on 2027-12-31, always built from source.
+        go = self.compat_step("Build the Go v1 reference-check binary")
+        self.assertEqual(go["if"], "matrix.candidate == 'go'")
+        self.assertIn("make build BINARY=lxmf-vanity-linux-amd64", go["run"])
+        self.assertIn("2027-12-31", (Path(__file__).parent / ".github/workflows/reference-compat.yml").read_text())
+        downloads = [s for s in job["steps"] if s.get("uses", "").startswith("actions/download-artifact@")]
+        self.assertEqual(len(downloads), 1)
         # The Rust candidate is the called run's bundle, or is built here, before upstream code is installed.
         build = self.compat_step("Build the Rust candidate")
         channel = tomllib.loads((Path(__file__).parent / "rust/rust-toolchain.toml").read_text())["toolchain"]
         self.assertEqual(build["env"], {"RUSTUP_TOOLCHAIN": channel["channel"]})
         self.assertIn("cargo build --release --locked -p lxmf-vanity-cli", build["run"])
         self.assertEqual(build["if"], "matrix.candidate == 'rust' && !inputs.use_release_binary")
-        download = next(s for s in job["steps"] if s.get("with", {}).get("name", "").startswith("rust-candidate-"))
-        self.assertEqual(download["with"], {"name": "rust-candidate-lxmf-vanity-linux-amd64",
-                                            "path": "rust-candidate"})
+        download, = downloads
+        self.assertEqual(download["with"], {"name": "lxmf-vanity-linux-amd64", "path": "artifact"})
         verify = self.compat_step("Verify the Rust candidate's digest")
         self.assertEqual(download["if"], verify["if"])
         self.assertEqual(verify["if"], "matrix.candidate == 'rust' && inputs.use_release_binary")
@@ -773,7 +832,7 @@ class WorkflowPolicyTests(unittest.TestCase):
         for record, passes in ((f"{good}  {name}\n", True), (f"{'0' * 64}  {name}\n", False),
                                (f"{good}  other\n", False), ("", False)):
             with self.subTest(record=record), tempfile.TemporaryDirectory() as directory:
-                bundle = Path(directory, "rust-candidate")
+                bundle = Path(directory, "artifact")
                 bundle.mkdir()
                 (bundle / name).write_bytes(data)
                 (bundle / f"{name}.sha256").write_bytes(record.encode())

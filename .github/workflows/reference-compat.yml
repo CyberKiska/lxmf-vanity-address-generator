@@ -4,13 +4,13 @@ on:
   workflow_call:
     inputs:
       use_release_binary:
-        description: Test the Linux/amd64 artifact built by the calling workflow
+        description: Test the Rust Linux/amd64 bundle built by the calling workflow
         type: boolean
         default: false
       candidate:
-        description: Check only "go" or "rust"; empty checks both
+        description: Check "rust" (the default) or "go"; empty checks both
         type: string
-        default: ''
+        default: rust
   workflow_dispatch:
   schedule:
     - cron: '17 5 * * *'
@@ -28,7 +28,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        candidate: ${{ fromJSON(inputs.candidate && format('["{0}"]', inputs.candidate) || '["go","rust"]') }}
+        # The scheduled and manual runs have no inputs and check both. The Go v1 leg is always built
+        # from source here; remove it when Go v1 support ends on 2027-12-31.
+        candidate: ${{ fromJSON(inputs.candidate && format('["{0}"]', inputs.candidate) || '["rust","go"]') }}
     env:
       BINARY: ${{ matrix.candidate == 'rust' && 'lxmf-vanity-rust' || 'lxmf-vanity-linux-amd64' }}
     outputs:
@@ -39,28 +41,18 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        if: matrix.candidate == 'go' && !inputs.use_release_binary
+        if: matrix.candidate == 'go'
         env:
           GOTOOLCHAIN: auto # Let the pinned action select go.mod's toolchain; it then sets local.
         with:
           go-version-file: go.mod
           cache: false
-      - name: Build the standalone reference-check binary
-        if: matrix.candidate == 'go' && !inputs.use_release_binary
+      - name: Build the Go v1 reference-check binary
+        if: matrix.candidate == 'go'
         run: |
           set -eu
           test "$(go env GOVERSION)" = "$(awk '$1 == "toolchain" {print $2}' go.mod)"
           make build BINARY=lxmf-vanity-linux-amd64
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        if: matrix.candidate == 'go' && inputs.use_release_binary
-        with:
-          name: lxmf-vanity-linux-amd64
-      - name: Verify the release executable
-        if: matrix.candidate == 'go' && inputs.use_release_binary
-        run: |
-          set -eu
-          sha256sum -c lxmf-vanity-linux-amd64.sha256
-          chmod u+x lxmf-vanity-linux-amd64
       - name: Build the Rust candidate from this commit
         if: matrix.candidate == 'rust' && !inputs.use_release_binary
         env:
@@ -75,16 +67,16 @@ jobs:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         if: matrix.candidate == 'rust' && inputs.use_release_binary
         with:
-          name: rust-candidate-lxmf-vanity-linux-amd64
-          path: rust-candidate
+          name: lxmf-vanity-linux-amd64
+          path: artifact
       - name: Verify the Rust candidate's digest
         if: matrix.candidate == 'rust' && inputs.use_release_binary
         run: |
           set -eu
           # An exact comparison: `sha256sum -c` can accept a malformed digest line.
-          digest=$(sha256sum rust-candidate/lxmf-vanity-linux-amd64 | cut -d' ' -f1)
-          test "$digest  lxmf-vanity-linux-amd64" = "$(cat rust-candidate/lxmf-vanity-linux-amd64.sha256)"
-          cp rust-candidate/lxmf-vanity-linux-amd64 "$BINARY"
+          digest=$(sha256sum artifact/lxmf-vanity-linux-amd64 | cut -d' ' -f1)
+          test "$digest  lxmf-vanity-linux-amd64" = "$(cat artifact/lxmf-vanity-linux-amd64.sha256)"
+          cp artifact/lxmf-vanity-linux-amd64 "$BINARY"
           chmod u+x "$BINARY"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
@@ -152,8 +144,8 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          # reference-notify.yml downloads the Go name.
-          name: reference-provenance${{ matrix.candidate == 'rust' && '-rust' || '' }}
+          # reference-notify.yml downloads the Rust name.
+          name: reference-provenance${{ matrix.candidate == 'go' && '-go' || '' }}
           if-no-files-found: warn
           path: |
             reference-selection.json
