@@ -18,6 +18,8 @@ jobs:
   reference:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      BINARY: lxmf-vanity-rust
     outputs:
       rns: ${{ steps.resolve.outputs.rns }}
       lxmf: ${{ steps.resolve.outputs.lxmf }}
