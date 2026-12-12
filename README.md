@@ -133,6 +133,8 @@ and usage errors behave as without the setting.
 release candidate `v2.0.0-rc.1` measured 1.37–1.46 times the Go v1.0.0 rate in segmented mode
 and 2.16–2.29 times in independent mode, with 1 and 8 workers, in paired,
 interleaved runs; background indexing was running during the measurement.
+For the Rust v2 comparison on an M3 Max, see the
+[measurements, trade-offs and reproduction commands](rust/BENCHMARKS.md).
 Linux and Windows performance has not been measured. Use `--benchmark` on your
 own hardware.
 
