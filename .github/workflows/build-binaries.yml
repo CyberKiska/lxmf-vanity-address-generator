@@ -1,11 +1,13 @@
 name: Build binaries
 
+# The Go v1 maintenance line (supported until 2027-12-31). A tag runs the workflow of the commit
+# it points to: v1 tags on this branch run this file, and main's workflow refuses v1 tags.
 on:
   push:
-    branches: [main]
+    branches: [release/v1]
     tags: ['v*.*.*']
   pull_request:
-    branches: [main]
+    branches: [release/v1]
   workflow_dispatch:
 
 concurrency:
@@ -39,13 +41,13 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$REF_TYPE" = tag ]; then
-            if [[ ! "$REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]]; then
-              echo 'Invalid release tag: expected vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N'
+            if [[ ! "$REF_NAME" =~ ^v1\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]]; then
+              echo 'Invalid release tag: this branch releases only v1.MINOR.PATCH or v1.MINOR.PATCH-rc.N'
               exit 1
             fi
             version="$REF_NAME"
           else
-            version="main-${COMMIT:0:12}"
+            version="release-v1-${COMMIT:0:12}"
           fi
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -320,7 +322,7 @@ jobs:
           retention-days: 30
 
   attest:
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/release/v1' || startsWith(github.ref, 'refs/tags/v'))
     needs: [build, smoke, compatibility]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -374,6 +376,7 @@ jobs:
         run: |
           set -euo pipefail
           for file in *.sha256; do sha256sum -c "$file"; done
-          args=(release create "$RELEASE_TAG" --verify-tag --target "$RELEASE_COMMIT" --title "$RELEASE_TAG" --generate-notes)
+          # A v1 patch never becomes GitHub's "Latest" release: that stays on the Rust v2 line.
+          args=(release create "$RELEASE_TAG" --verify-tag --target "$RELEASE_COMMIT" --title "$RELEASE_TAG" --generate-notes --latest=false)
           if [[ "$RELEASE_TAG" == *-rc.* ]]; then args+=(--prerelease); fi
           gh "${args[@]}" ./*

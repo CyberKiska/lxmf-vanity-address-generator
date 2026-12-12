@@ -134,6 +134,64 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertIn("steps.download.outcome == 'success'", slow["if"])
         self.assertEqual(steps["download"]["if"], "steps.record.outputs.present == 'true'")
 
+    def run_script(self, script, root, **env):
+        return subprocess.run([BASH, "-c", script], cwd=root, env=dict(os.environ, **env), capture_output=True,
+                              text=True, timeout=60)
+
+    def test_this_branch_builds_and_releases_only_v1(self):
+        # The Go v1 maintenance line: CI runs on release/v1, and main's workflow refuses v1 tags.
+        workflow = self.workflows["build-binaries"]
+        on = workflow.get("on") or workflow["true"]  # Ruby's YAML reads the key `on` as true.
+        self.assertEqual(on["push"]["branches"], ["release/v1"])
+        self.assertEqual(on["pull_request"]["branches"], ["release/v1"])
+        self.assertEqual(workflow["jobs"]["attest"]["if"], "github.event_name == 'push' && (github.ref == "
+                         "'refs/heads/release/v1' || startsWith(github.ref, 'refs/tags/v'))")
+        step = next(s for s in workflow["jobs"]["build"]["steps"] if s.get("id") == "version")
+        for ref_type, name, expected in (
+                ("tag", "v1.0.1", "v1.0.1"), ("tag", "v1.2.3-rc.1", "v1.2.3-rc.1"), ("tag", "v1.10.0", "v1.10.0"),
+                ("tag", "v2.0.0", None), ("tag", "v2.0.0-rc.1", None), ("tag", "v0.9.0", None),
+                ("tag", "v10.0.0", None), ("tag", "v1.0", None), ("tag", "v01.0.1", None),
+                ("branch", "release/v1", "release-v1-0123456789ab")):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory, "output")
+                result = self.run_script(step["run"], directory, REF_TYPE=ref_type, REF_NAME=name,
+                                         COMMIT="0123456789abcdef", GITHUB_OUTPUT=str(output))
+                self.assertEqual(result.returncode == 0, expected is not None, result.stdout)
+                self.assertEqual(output.read_text() if output.exists() else None,
+                                 expected and f"version={expected}\n")
+
+    def test_v1_release_is_published_without_becoming_latest(self):
+        job = self.workflows["build-binaries"]["jobs"]["release"]
+        self.assertEqual(job["needs"], ["build", "attest"])
+        step = job["steps"][-1]
+        if subprocess.run([BASH, "-c", "command -v sha256sum"], capture_output=True).returncode:
+            self.skipTest("requires sha256sum")
+        names = ["lxmf-vanity-linux-amd64", "lxmf-vanity-windows-amd64.exe"]
+        for tag, broken in (("v1.0.1", False), ("v1.0.2-rc.1", False), ("v1.0.1", True)):
+            with self.subTest(tag=tag, broken=broken), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "artifacts").mkdir()
+                for name in names:
+                    (root / "artifacts" / name).write_bytes(name.encode())
+                    digest = "0" * 64 if broken else hashlib.sha256(name.encode()).hexdigest()
+                    (root / "artifacts" / f"{name}.sha256").write_bytes(f"{digest}  {name}\n".encode())
+                (root / "bin").mkdir()
+                (root / "bin/gh").write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALLS"\n', newline="\n")
+                (root / "bin/gh").chmod(0o700)
+                result = self.run_script('export PATH="$BIN:$PATH"\n' + step["run"], root / "artifacts",
+                                         BIN=str(root / "bin"), CALLS=str(root / "calls"), RELEASE_TAG=tag,
+                                         RELEASE_COMMIT="0123abc")
+                self.assertEqual(result.returncode == 0, not broken, result.stderr)
+                if broken:
+                    self.assertFalse((root / "calls").exists())
+                    continue
+                call, = (root / "calls").read_text().splitlines()
+                options = call.split()
+                self.assertEqual(options[:9], ["release", "create", tag, "--verify-tag", "--target", "0123abc",
+                                               "--title", tag, "--generate-notes"])
+                self.assertIn("--latest=false", options)
+                self.assertEqual("--prerelease" in options, "-rc." in tag)
+
     def pinned_step(self, name):
         return next(s for s in self.workflows["build-binaries"]["jobs"]["pinned-reference"]["steps"]
                     if s.get("name", "").startswith(name))
