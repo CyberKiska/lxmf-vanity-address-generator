@@ -1,19 +1,21 @@
 # LXMF Vanity Address Generator
 
-A cross-platform, parallel Go CLI that generates Reticulum identities whose
+A cross-platform, parallel command-line tool that generates Reticulum identities whose
 `lxmf.delivery` destination has a chosen hexadecimal prefix and/or suffix.
-The executable uses only the Go standard library. Python is used for optional
-verification and reference tests, never in the search loop.
+Version 2 is written in Rust; the original Go version 1 stays available and
+supported until 2027-12-31 (see [Staying on Go v1](#staying-on-go-v1)).
+Python is used for optional verification and reference tests, never in the search loop.
 
 ## Install and first run
 
-Use the newest available binary bundle from [Releases](https://github.com/CyberKiska/lxmf-vanity-address-generator/releases).
-If no release has been published, use a trusted successful `main` run's Actions
-artifact or build from source. Owner-created `vMAJOR.MINOR.PATCH` (or `-rc.N`)
-tags publish the same smoke-tested and attested bytes after all gates pass.
+Use the newest binary bundle from [Releases](https://github.com/CyberKiska/lxmf-vanity-address-generator/releases).
+The download names are unchanged from v1: `lxmf-vanity-linux-amd64`,
+`lxmf-vanity-linux-arm64`, `lxmf-vanity-darwin-arm64`, `lxmf-vanity-windows-amd64.exe`
+and `lxmf-vanity-windows-arm64.exe`. Owner-created `vMAJOR.MINOR.PATCH` tags publish
+the same smoke-tested and attested bytes after all gates pass. Release-candidate
+tags (`-rc.N`) are built, checked and attested, but not published.
 
-Extract the matching OS/architecture bundle and verify its checksum and
-provenance. On Linux:
+Verify the checksum and provenance of the binary you downloaded. On Linux:
 
 ```bash
 sha256sum -c lxmf-vanity-linux-amd64.sha256
@@ -26,22 +28,42 @@ The macOS download targets Apple Silicon (arm64). On macOS use `shasum -a 256 -c
 `(Get-FileHash <binary>.exe -Algorithm SHA256).Hash` with the bundled `.sha256`
 file, and use the same `gh attestation verify` command. Checksums detect
 corruption; attestations bind bytes to the build. Pull-request artifacts are
-unattested test builds. Read [SECURITY.md](SECURITY.md) before creating an identity.
+unattested test builds. Next to the binary, every file of a bundle starts with
+the binary's name: the checksum (`.sha256`), the build information
+(`.build-info.txt`) and the license notices (`.LICENSE`,
+`.THIRD_PARTY_LICENSES.txt`, `.RUST_STD_COPYRIGHT.html`, `.RUST_STD_LICENSES.txt`, and on
+Linux `.MUSL_NOTICE.txt`). Read [SECURITY.md](SECURITY.md) before creating an identity.
 
-Build and use from source:
+Platforms:
 
-Release builds use Go 1.27.4. The minimum Go version is 1.26.11.
+- **Linux** amd64 and arm64: static position-independent executables with no ELF
+  interpreter and no shared-library dependencies, so they need no particular C library.
+- **macOS** on Apple Silicon. The binary declares macOS 13.0 as its minimum, but
+  macOS 13 has not been tested and is not claimed as supported.
+- **Windows** x64 and arm64, built with the static C runtime: the import tables name
+  only Windows system DLLs, no Visual C++ runtime. A run on a clean system without
+  the Visual C++ runtime installed has not been tested.
 
-Install from source with `go install github.com/CyberKiska/lxmf-vanity-address-generator@latest`.
-The resulting command is named `lxmf-vanity-address-generator`; local Makefile
-builds and downloadable artifacts use `lxmf-vanity`.
+Build from source with the Rust toolchain that `rust/rust-toolchain.toml` pins
+(1.100.1; `rustup` selects it automatically), from the release tag:
 
 ```bash
-make build
+git clone --branch v2.0.0 https://github.com/CyberKiska/lxmf-vanity-address-generator.git
+cd lxmf-vanity-address-generator
+cargo install --locked --path rust/cli
+lxmf-vanity --version
+```
+
+The command is named `lxmf-vanity`, like the downloads. A source build reports
+`2.0.0`; release bundles report the tag, `v2.0.0`. The attested bundles are the
+qualified artifacts: a plain source build on Linux is dynamically linked, and
+`go install` cannot install version 2.
+
+```bash
 identity_dir="$HOME/.lxmf-identities"
 mkdir -m 700 "$identity_dir"
-./lxmf-vanity --prefix cafe --out "$identity_dir/cafe"
-./lxmf-vanity --prefix abc --postfix def --workers 4 --out "$identity_dir/abc-def"
+lxmf-vanity --prefix cafe --out "$identity_dir/cafe"
+lxmf-vanity --prefix abc --postfix def --workers 4 --out "$identity_dir/abc-def"
 ```
 
 Use a directory you control, outside the source checkout, shared folders and
@@ -58,9 +80,9 @@ positional arguments are rejected before any output files are created.
 | `--prefix <hex>` | Desired address prefix |
 | `--postfix <hex>` | Desired address suffix |
 | `--generator segmented\|independent` | Default segmented; independent redraws both halves for every candidate |
-| `--workers <int>` | Parallel workers, 1–256; defaults to `GOMAXPROCS` |
+| `--workers <int>` | Parallel workers, 1–256; defaults to the available CPUs |
 | `--json` | One public result object for generation, inspection, benchmark, version and failures |
-| `--version` | Print build version, Go version and target |
+| `--version` | Print build version, compiler version and target |
 | `--inspect <file>` | Print public metadata only; no search or writes |
 | `--out <path>` | Private identity file; defaults to `identity` |
 | `--fallback-out <path>` | Separately preflighted fallback file |
@@ -82,6 +104,37 @@ deadlines. Failed attempts do not reduce the remaining-time distribution.
 Use short patterns initially. `--dry-run` cannot produce a usable
 identity because the private bytes are discarded; use `--benchmark` to measure
 performance.
+
+The default worker count is the number of CPUs the operating system makes
+available, clamped to 1–256. Version 2 does not read the `GOMAXPROCS`
+environment variable, which set the default in Go v1.
+
+## Changes from Go v1
+
+Version 2 keeps the identity format, key derivation, flags, exit statuses, JSON
+fields and file-safety rules of Go v1. Every intended difference is listed, with
+its reason, in the [deviation register](rust/DEVIATIONS.md), which each release's
+notes publish in full. The ones most users notice: `--version` names the Rust
+compiler; the default worker count no longer reads `GOMAXPROCS`; a failing
+system random source is reported as an error instead of crashing; and the Linux
+binaries are static.
+
+**FIPS 140-3.** The Rust build is not FIPS 140-3 validated and contains no
+validated cryptographic module. It still honors an explicit FIPS request in
+`GODEBUG`, read as Go reads it (comma-separated `key=value` settings, the
+rightmost `fips140` wins), before any cryptographic work or file access:
+`fips140=on` or `debug` refuses search, dry run, benchmark and inspection with
+exit status 1; `fips140=only` fails with exit status 1, as in Go v1; an unknown
+`fips140` value is a usage error (exit status 2) for every command. `fips140=off`,
+or no setting, runs normally. Apart from an unknown value, `--help`, `--version`
+and usage errors behave as without the setting.
+
+**Performance.** On an Apple M1 (4 performance and 4 efficiency cores), the
+release candidate `v2.0.0-rc.1` measured 1.37–1.46 times the Go v1.0.0 rate in segmented mode
+and 2.16–2.29 times in independent mode, with 1 and 8 workers, in paired,
+interleaved runs; background indexing was running during the measurement.
+Linux and Windows performance has not been measured. Use `--benchmark` on your
+own hardware.
 
 ## Compatibility
 
@@ -105,13 +158,14 @@ configured to run daily and on builds, with both PyCA and internal providers.
 Per-run summaries and provenance artifacts record selected versions, providers,
 Python/pip versions and installed wheel hashes. The 1.4.2 fixture is historical;
 the unchanged 131-vector corpus is the byte-level contract. Tests include actual
-LXMF delivery registration, signatures, encryption, Go-file loading and `rnid`
-imports. The Go CLI also inspects a file saved by RNS and checks its public
+LXMF delivery registration, signatures, encryption, loading files saved by this tool and `rnid`
+imports. The CLI also inspects a file saved by RNS and checks its public
 identity, delivery address and preservation of the original private bytes.
-RNS 1.6.1 and LXMF 1.3.1 pass these checks with both providers. Core
-mismatches or unavailable checks block builds. Only specifically
-recognised optional `rnid` option changes become an explicit skipped-check
-warning. Scheduled jobs may be delayed or disabled after repository inactivity.
+RNS 1.6.2 and LXMF 1.3.2 pass these checks with both providers. Mismatches
+or unavailable checks block builds; for the release bytes every check must
+complete. The daily run also checks a Go v1 build while Go v1 is supported; there
+only specifically recognised optional `rnid` option changes become an explicit
+skipped-check warning. Scheduled jobs may be delayed or disabled after repository inactivity.
 
 The Base64 export is URL-safe for `rnid -M=<value>`; the equals form is necessary
 when an encoded value begins with `-`. Real private exports should never be
@@ -155,9 +209,8 @@ trusted; this does not protect against someone allowed to modify its contents.
 
 Publication syncs a temporary file and prefers an atomic, no-replace hard link.
 Filesystems without hard links use exclusive creation; that fallback is not
-crash-atomic. Directory sync is best effort (unavailable through Go on Windows,
-reported as a notice), so portable power-loss durability
-is not guaranteed. Keep backups.
+crash-atomic. Directory sync is best effort (unavailable on Windows, reported as
+a notice), so portable power-loss durability is not guaranteed. Keep backups.
 
 Every winner is re-derived and checked against the pattern before writing.
 Completed temporary and published files are verified through protected, bounded
@@ -172,8 +225,9 @@ search. `--save-retry-timeout` applies between operations and cannot interrupt a
 blocked filesystem call. During recovery, two fresh Ctrl-C presses within ten
 seconds abandon the in-memory winner; any retained files remain reported.
 SIGTERM/SIGHUP do not confirm discard. Handled cancellation preserves an
-in-flight completed match. SIGQUIT, SIGKILL, runtime-fatal entropy failures and
-machine loss are outside this recovery guarantee.
+in-flight completed match. SIGQUIT, SIGKILL, crashes and machine loss are
+outside this recovery guarantee. A failing system random source ends the search
+with an error; a match already found is still saved.
 
 `--json` produces one public object with status, public keys/address when
 available, verified/unverified paths, deviations, notices, attempts, elapsed
@@ -195,8 +249,8 @@ anchored to it and cannot succeed unless `--fallback-out` was configured.
 
 The default segmented generator draws 64 bytes at segment start, then a fresh
 32-byte Ed25519 seed for each discarded candidate, replacing the X25519 half
-after 65,536 candidates. Both independent secret inputs come from Go's
-OS-backed `crypto/rand.Reader`. `--generator independent` redraws both halves
+after 65,536 candidates. Both independent secret inputs come from the
+operating system's random source, with no fallback. `--generator independent` redraws both halves
 per candidate. This process emits at most one identity per segment; recovery
 copies are the same identity. Segment count does not bound wall-clock exposure,
 and cloned process/VM snapshots can duplicate state. Independent mode avoids
@@ -205,9 +259,8 @@ deliberate reuse but does not make snapshots safe.
 The CLI attempts to disable Unix core dumps and Linux dumpability before secrets.
 This is best effort, and does not make tracebacks or same-user access safe.
 Owned private buffers are cleared on handled returns, with no complete erasure
-guarantee for compiler/runtime copies, opaque provider objects, swap or crashes.
-RNS requires X25519, which is unavailable in Go's FIPS-only mode; startup returns
-a normal unsupported-provider error. Known-answer checks exercise the standard
+guarantee for compiler copies, swap or crashes. See "Changes from Go v1" for the
+FIPS behavior. Known-answer checks exercise the standard
 and segmented paths before searching; they are smoke checks, not proof of binary
 integrity or entropy quality.
 
@@ -243,44 +296,53 @@ behavioral mismatch causes a nonzero exit.
 
 ```bash
 # Optional CI assertion and provider selection:
-.venv/bin/python verify.py "$identity_dir/cafe" --expect-rns-version 1.6.1 --provider pyca
+.venv/bin/python verify.py "$identity_dir/cafe" --expect-rns-version 1.6.2 --provider pyca
 # Explicit independent calculation without an RNS compatibility claim:
 .venv/bin/python verify.py "$identity_dir/cafe" --manual-only
 ```
 
 ## Development and distribution
 
+The Rust workspace is in `rust/` (crates `core`, `cli` and `platform`), with a
+committed `Cargo.lock` and the toolchain pinned by `rust/rust-toolchain.toml`:
+
 ```bash
-make test          # Go and Python tests
-make check         # tests, race detector, vet
-make lint          # format, five target vets, module hygiene
-make gate PYTHON=.venv/bin/python # full local gate; install rns/lxmf first
-make fuzz          # bounded matcher fuzzing
-make compatibility PYTHON=.venv/bin/python
-make oracle PYTHON=.venv/bin/python RNS_FLAGS='--expect-rns-version 1.6.1 --provider internal'
-make bench
-make build-all     # Linux and Windows amd64/arm64; macOS arm64
-make clean         # removes known build binaries; preserves identities
+cd rust
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --release --locked -p lxmf-vanity-cli
 ```
 
+Repository-level checks, from the repository root:
+
+```bash
+python3 -m unittest discover -p '*_test.py'
+python3 scripts/check_rust_deps.py          # dependency allowlist
+python3 scripts/rust_inventory.py --check   # third-party inventory and license notices
+python3 -I conformance/run.py --binary rust/target/release/lxmf-vanity
+```
+
+The Go v1 sources stay in the repository root while Go v1 is supported; the
+Makefile (`make test`, `make lint`, `make build`) builds and tests them. Go v1
+changes and releases are made on the `release/v1` branch.
+
 In **Actions → Build binaries → a successful run → Artifacts**, download the
-bundle for Linux or Windows (amd64/arm64) or macOS (arm64). Bundles include checksums
-and build information and expire after 60 days. Published releases persist.
+bundle for Linux or Windows (amd64/arm64) or macOS (arm64). Bundles include checksums,
+build information and license notices, and expire after 60 days. Published releases persist.
 
-CI uses the single release Go toolchain for tests and builds; it does not
-multiply jobs by historical Go or RNS versions. The two RNS providers run
-sequentially in one compatibility job.
-
-One Linux job builds the five cgo-free PIE binaries and uses one installation of
-`govulncheck` for the source and binary scans. Each platform bundle includes a
-SHA-256 checksum and build information. The native jobs execute the downloaded
-binaries, and the Linux/amd64 bundle also supplies the FIPS and RNS checks.
-The Apple Silicon job runs the macOS tests and independently rebuilds Linux/amd64
-for byte comparison. Attestation and release require all native and reference checks.
-The build job holds read permission only; isolated attestation and publication
-jobs execute no project scripts or downloaded binaries. Successful trusted
-`main` and validated release-tag builds receive
-GitHub build-provenance attestations after those gates pass. Verify a downloaded binary with:
+Each release target is built twice, on two fresh native runners, offline from
+vendored crates that are checked against `Cargo.lock`, and without CPU-specific
+tuning. The two copies are compared byte for byte; Linux x86-64 must match. The
+native jobs execute the downloaded release bytes, inspect their linkage, and run
+the conformance suite on its own and against the pinned Go v1.0.0 release. The
+Linux x86-64 bundle also runs the RNS/LXMF reference checks with both providers,
+and RustSec advisories are checked for the same commit. Attestation and release
+require all of these. The build and check jobs hold read permission only; the isolated
+attestation and publication jobs check out nothing and execute no project
+scripts or downloaded binaries. Successful trusted `main` and validated
+release-tag builds receive GitHub build-provenance attestations after those
+gates pass. Verify a downloaded binary with:
 
 ```bash
 gh attestation verify ./lxmf-vanity-linux-amd64 --repo CyberKiska/lxmf-vanity-address-generator
@@ -288,8 +350,33 @@ gh attestation verify ./lxmf-vanity-linux-amd64 --repo CyberKiska/lxmf-vanity-ad
 
 Checksums detect corruption; provenance verification binds the binary to its
 build. Pull-request artifacts are test builds and are not attested. Use the
-workflow logs for validation results and `make bench` or `--benchmark` to measure
-performance on your own hardware.
+workflow logs for validation results and `--benchmark` to measure performance
+on your own hardware.
+
+## Staying on Go v1
+
+Go v1 is supported until **2027-12-31**. Its patch releases fix only security,
+protocol-correctness and key-loss or recovery problems (see [SECURITY.md](SECURITY.md)).
+Go v1 binaries stay on the Releases page with the same bundle names, and are
+verified the same way; v1 patch releases are not marked "Latest", which stays on
+version 2. The 64-byte identity file format is the same in both versions.
+
+Install from source with Go 1.26.11 or later (releases use Go 1.27.4):
+
+```bash
+go install github.com/CyberKiska/lxmf-vanity-address-generator@v1.0.0
+```
+
+`v1.0.0` is the original reference release and never changes. For actual use,
+substitute the newest v1 patch release. `@latest` also resolves to the newest v1
+release: the Go module path has no `/v2` suffix, so the version 2 tags are not
+versions of the Go module, and `go install` cannot install the Rust version. The
+Go command is named `lxmf-vanity-address-generator`.
+
+## Credits
+
+The Rust version started from an independent Rust rewrite of this tool by
+sozidatel (https://github.com/sozidatel).
 
 ## License
 
