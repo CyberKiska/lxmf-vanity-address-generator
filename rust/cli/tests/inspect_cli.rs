@@ -4,6 +4,9 @@
 //! Each test runs the built binary on public fixtures only: the golden vector from the Reticulum
 //! reference, written into a directory this file creates and removes.
 
+#[cfg(unix)]
+pub mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -639,8 +642,7 @@ fn version_and_help_work_under_fips_only() {
 #[test]
 fn a_stdout_nobody_reads_is_a_delivery_failure_with_exit_1() {
     let (_dir, path) = golden_dir(true);
-    let (reader, writer) = std::io::pipe().expect("pipe");
-    drop(reader);
+    let writer = common::closed_pipe();
     let out = command(&["--inspect", &path])
         .stdout(writer)
         .stderr(Stdio::piped())

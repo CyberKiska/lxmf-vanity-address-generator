@@ -202,6 +202,33 @@ impl Shared<'_> {
     }
 }
 
+/// Flush on every worker exit, including unwinding in non-aborting builds.
+struct WorkerAttempts<'a> {
+    pending: u64,
+    total: &'a AtomicU64,
+    shared: &'a Shared<'a>,
+}
+
+impl WorkerAttempts<'_> {
+    fn flush(&mut self) {
+        if self.pending != 0 {
+            // Relaxed: a plain counter; the joins order the final value.
+            self.total.fetch_add(self.pending, Ordering::Relaxed);
+            self.pending = 0;
+        }
+    }
+}
+
+impl Drop for WorkerAttempts<'_> {
+    fn drop(&mut self) {
+        self.flush();
+        // The parent may be joining a different, still searching worker.
+        if thread::panicking() {
+            self.shared.fail(SearchError::WorkerPanicked);
+        }
+    }
+}
+
 impl Searcher {
     #[must_use]
     pub fn new(max_attempts: u64, mode: Mode, matcher: Option<Matcher>) -> Self {
@@ -271,11 +298,25 @@ impl Searcher {
                 }
             });
             let mut handles = Vec::with_capacity(workers);
+            let shared = &shared;
             for _ in 0..workers {
                 if stop.is_stopped() {
                     break;
                 }
-                match thread::Builder::new().spawn_scoped(scope, || self.worker(&shared)) {
+                // Reserve before spawning: earlier workers may already own
+                // the entire cap. Unbounded searches need no reservation.
+                let budget = if self.max_attempts == 0 {
+                    0
+                } else {
+                    let first = self.reserve(shared.batch);
+                    if first == 0 {
+                        break;
+                    }
+                    first
+                };
+                match thread::Builder::new()
+                    .spawn_scoped(scope, move || self.worker(shared, budget))
+                {
                     Ok(handle) => handles.push(handle),
                     Err(error) => {
                         // Running workers see the flag and stop.
@@ -319,7 +360,12 @@ impl Searcher {
     }
 
     /// Port of `searcher.worker`. The per-candidate loop allocates nothing.
-    fn worker(&self, shared: &Shared<'_>) {
+    fn worker(&self, shared: &Shared<'_>, mut budget: u64) {
+        let mut attempts = WorkerAttempts {
+            pending: 0,
+            total: &self.attempts,
+            shared,
+        };
         let mut generator = match CandidateGenerator::new(self.mode) {
             Ok(generator) => generator,
             Err(InvalidSegmentLength) => {
@@ -327,8 +373,6 @@ impl Searcher {
                 return;
             }
         };
-        let mut local: u64 = 0;
-        let mut budget: u64 = 0;
         loop {
             // One Acquire load per candidate; no clock read.
             if shared.stop.is_stopped() {
@@ -356,11 +400,9 @@ impl Searcher {
                     break;
                 }
             };
-            local += 1;
-            if local >= FLUSH_INTERVAL {
-                // Relaxed: a plain counter; the joins order the final value.
-                self.attempts.fetch_add(local, Ordering::Relaxed);
-                local = 0;
+            attempts.pending += 1;
+            if attempts.pending == FLUSH_INTERVAL {
+                attempts.flush();
             }
             if self
                 .matcher
@@ -376,11 +418,6 @@ impl Searcher {
                 break;
             }
         }
-        if local > 0 {
-            self.attempts.fetch_add(local, Ordering::Relaxed);
-        }
-        // `generator` is dropped here, inside the worker's thread, and wipes
-        // itself.
     }
 
     /// Port of `reserveAttempts`: takes up to `batch` of the remaining
@@ -543,6 +580,22 @@ mod tests {
         assert_eq!(searcher.attempts(), 0);
     }
 
+    #[test]
+    fn a_panicking_worker_flushes_its_completed_attempts() {
+        let calls = AtomicU32::new(0);
+        let source = FromFn(|buf: &mut [u8]| {
+            assert!(calls.fetch_add(1, Ordering::Relaxed) < 3, "injected panic");
+            buf.fill(42);
+            Ok(())
+        });
+        let searcher = Searcher::new(0, Mode::Independent, None);
+        assert!(matches!(
+            run(&searcher, 1, &source),
+            SearchOutcome::Failed(SearchError::WorkerPanicked)
+        ));
+        assert_eq!(searcher.attempts(), 3);
+    }
+
     // Go: TestSearcherHonorsCancellation
     #[test]
     fn a_stop_before_any_candidate_gives_cancelled_and_no_attempts() {
@@ -638,6 +691,43 @@ mod tests {
             warning.map(|w| w.to_string()),
             Some("secure random source failed: unexpected EOF".into())
         );
+    }
+
+    #[test]
+    fn stop_during_a_segment_refill_counts_only_completed_candidates() {
+        for fail in [false, true] {
+            let stop = StopSignal::new();
+            let calls = AtomicU32::new(0);
+            let source = FromFn(|buf: &mut [u8]| {
+                match calls.fetch_add(1, Ordering::Relaxed) {
+                    0 => assert_eq!(buf.len(), 64),
+                    1 => {
+                        // Three attempts left in the reservation.
+                        assert_eq!(buf.len(), 3 * 32);
+                        stop.cancel();
+                        if fail {
+                            buf[0] = 1;
+                            return Err(EntropyError::new("partial refill"));
+                        }
+                    }
+                    _ => panic!("read past cancellation"),
+                }
+                buf.fill(42);
+                Ok(())
+            });
+            let searcher = Searcher::new(4, Mode::Segmented { length: 100 }, None);
+            let result = searcher.run(1, &stop, None, &source);
+            if fail {
+                assert!(matches!(
+                    result,
+                    SearchOutcome::Failed(SearchError::Entropy(_))
+                ));
+                assert_eq!(searcher.attempts(), 1);
+            } else {
+                assert!(matches!(result, SearchOutcome::Cancelled));
+                assert_eq!(searcher.attempts(), 2);
+            }
+        }
     }
 
     // Go: TestAttemptLimitIsExactAndKeepsWinner, TestAttemptBatchesDrainExactlyAcrossWorkers

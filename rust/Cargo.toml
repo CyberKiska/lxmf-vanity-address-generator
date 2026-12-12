@@ -22,7 +22,9 @@ x25519-dalek = { version = "=3.0.0", default-features = false, features = ["stat
 ed25519-dalek = { version = "=3.0.0" }
 sha2 = { version = "=0.11.1" }
 getrandom = { version = "=0.4.3" }
-subtle = { version = "=2.6.1" }
+# Keep Choice's optimization barrier inline. Recheck generated code and
+# time the joint CLI + timing build as described in SECURITY-REVIEW.md.
+subtle = { version = "=2.6.1", features = ["core_hint_black_box"] }
 zeroize = { version = "=1.9.2" }
 rustix = { version = "=1.1.6", features = ["fs", "process"] }
 signal-hook = { version = "=0.4.6" }

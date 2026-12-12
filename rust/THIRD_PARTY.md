@@ -52,7 +52,7 @@ superset of what one target compiles. "reviewed" is the flag in
 | signal-hook | 0.4.6 | MIT OR Apache-2.0 | linked | build-script (reviewed) | linux-amd64, linux-arm64, darwin-arm64 | channel, default, iterator |
 | signal-hook-registry | 1.4.8 | MIT OR Apache-2.0 | linked | none | linux-amd64, linux-arm64, darwin-arm64 | none |
 | signature | 3.0.0 | Apache-2.0 OR MIT | linked | none | all | none |
-| subtle | 2.6.1 | BSD-3-Clause | linked | none | all | const-generics, default, i128, std |
+| subtle | 2.6.1 | BSD-3-Clause | linked | none | all | const-generics, core_hint_black_box, default, i128, std |
 | syn | 2.0.119 | MIT OR Apache-2.0 | build only | none | linux-amd64, windows-amd64 | clone-impls, default, derive, full, parsing, printing, proc-macro |
 | typenum | 1.20.1 | MIT OR Apache-2.0 | linked | none | all | const-generics |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | build only | none | linux-amd64, windows-amd64 | none |

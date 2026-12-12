@@ -10,8 +10,10 @@
 //! It cannot show that code is constant time: it only fails to find a difference on one machine for
 //! these two classes. See `rust/SECURITY-REVIEW.md` for how to run and record it.
 //!
+//! Build with the CLI so Cargo unifies crypto features, including the subtle barrier.
 //! ```text
-//! cargo run --release --locked -p lxmf-vanity-ct-timing [-- SAMPLES]
+//! cargo build --release --locked -p lxmf-vanity-cli -p lxmf-vanity-ct-timing
+//! ./target/release/ct_timing [SAMPLES]
 //! ```
 //!
 //! This program handles no real secret: every input is thrown away.
