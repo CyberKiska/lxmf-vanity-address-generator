@@ -1,8 +1,27 @@
-//! Shared process checks for the Unix signal tests.
+//! Shared process checks for the Unix CLI tests.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+/// On macOS a concurrent spawn can inherit a pipe end before close-on-exec
+/// is set. Confirm EPIPE before handing the pipe to the CLI. Only the fixture
+/// is retried, never the command or its exit status.
+pub fn closed_pipe() -> io::PipeWriter {
+    let start = Instant::now();
+    loop {
+        let (reader, mut writer) = io::pipe().expect("pipe");
+        drop(reader);
+        if let Err(error) = writer.write_all(b"x") {
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            return writer;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "pipe still readable"
+        );
+    }
+}
 
 /// Cancel a search once it is ready. Return stdout and the remaining stderr.
 pub fn cancel_after_readiness(mut command: Command, signal: &str) -> (String, String) {

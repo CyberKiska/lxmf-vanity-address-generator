@@ -6,7 +6,7 @@
 //!
 //! Go: TestCLISignalsCancelAfterReadiness, TestClosedPipesSaveBeforeReportingDeliveryFailure.
 
-mod common;
+pub mod common;
 
 use std::process::{Command, Stdio};
 
@@ -43,8 +43,7 @@ fn each_signal_after_search_started_exits_130_with_context_canceled_within_five_
 
 #[test]
 fn a_closed_stdout_is_a_delivery_error_not_a_sigpipe_death() {
-    let (reader, writer) = std::io::pipe().expect("pipe");
-    drop(reader);
+    let writer = common::closed_pipe();
     // One digit is enough to exercise delivery after a successful search.
     let status = Command::new(BIN)
         .args(["--prefix", "0", "--dry-run", "--workers", "1", "--json"])

@@ -9,7 +9,7 @@
 //! TestClosedPipesSaveBeforeReportingDeliveryFailure (signals_unix_test.go).
 
 #[cfg(unix)]
-mod common;
+pub mod common;
 
 use std::fs;
 use std::path::PathBuf;
@@ -282,8 +282,7 @@ fn a_signal_during_the_search_of_a_saving_run_exits_130_and_writes_nothing() {
 #[test]
 fn closed_stdout_and_stderr_pipes_save_first_and_exit_3() {
     let dir = Scratch::new("closed");
-    let (reader, writer) = std::io::pipe().expect("pipe");
-    drop(reader);
+    let writer = common::closed_pipe();
     let status = command(&dir, &["--prefix", "f", "--workers", "1", "--out", "saved"])
         .stdout(Stdio::from(writer.try_clone().expect("clone")))
         .stderr(Stdio::from(writer))
