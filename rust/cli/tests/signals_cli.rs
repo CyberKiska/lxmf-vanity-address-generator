@@ -6,26 +6,17 @@
 //!
 //! Go: TestCLISignalsCancelAfterReadiness, TestClosedPipesSaveBeforeReportingDeliveryFailure.
 
-use std::io::{BufRead, BufReader, Read};
+mod common;
+
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_lxmf-vanity");
-
-/// Sends `signal` (`INT`, `TERM`, `HUP`) with the system `kill`: std cannot send these.
-fn send(pid: u32, signal: &str) {
-    let status = Command::new("kill")
-        .arg(format!("-{signal}"))
-        .arg(pid.to_string())
-        .status()
-        .expect("run kill");
-    assert!(status.success(), "kill -{signal} failed");
-}
 
 #[test]
 fn each_signal_after_search_started_exits_130_with_context_canceled_within_five_seconds() {
     for signal in ["INT", "TERM", "HUP"] {
-        let mut child = Command::new(BIN)
+        let mut command = Command::new(BIN);
+        command
             .args([
                 "--prefix",
                 "ffffffffffff",
@@ -35,43 +26,8 @@ fn each_signal_after_search_started_exits_130_with_context_canceled_within_five_
                 "--json",
             ])
             .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("start the binary");
-        let pid = child.id();
-        let mut stderr = BufReader::new(child.stderr.take().expect("stderr pipe"));
-        // The marker comes before the workers start; a missing one ends the test via the test
-        // harness timeout of the pipe closing when the child exits.
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = stderr.read_line(&mut line).expect("read stderr");
-            assert!(n > 0, "{signal}: stderr ended before `search started`");
-            if line == "search started\n" {
-                break;
-            }
-        }
-        let sent = Instant::now();
-        send(pid, signal);
-        let mut rest = String::new();
-        stderr
-            .read_to_string(&mut rest)
-            .expect("read the rest of stderr");
-        let mut stdout = String::new();
-        child
-            .stdout
-            .take()
-            .expect("stdout pipe")
-            .read_to_string(&mut stdout)
-            .expect("read stdout");
-        let status = child.wait().expect("wait");
-        assert!(
-            sent.elapsed() < Duration::from_secs(5),
-            "{signal}: slow exit"
-        );
-        assert_eq!(status.code(), Some(130), "{signal}: exit status");
+            .stdin(Stdio::null());
+        let (stdout, rest) = common::cancel_after_readiness(command, signal);
         assert!(
             stdout.contains("\"status\":\"cancelled\""),
             "{signal}: {stdout}"
@@ -89,8 +45,9 @@ fn each_signal_after_search_started_exits_130_with_context_canceled_within_five_
 fn a_closed_stdout_is_a_delivery_error_not_a_sigpipe_death() {
     let (reader, writer) = std::io::pipe().expect("pipe");
     drop(reader);
+    // One digit is enough to exercise delivery after a successful search.
     let status = Command::new(BIN)
-        .args(["--prefix", "0000", "--dry-run", "--workers", "1", "--json"])
+        .args(["--prefix", "0", "--dry-run", "--workers", "1", "--json"])
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::from(writer))
