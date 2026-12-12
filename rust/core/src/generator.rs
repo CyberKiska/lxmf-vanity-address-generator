@@ -42,9 +42,9 @@ use crate::identity::{CandidateInput, Identity};
 /// Go's `defaultSegmentLength` (`1 << 16`).
 pub const DEFAULT_SEGMENT_LENGTH: u32 = 1 << 16;
 
-/// Most seeds one read draws ahead of use (2 KiB). It bounds how many unused
-/// seeds are in memory, and so how long a seed waits for its candidate.
-pub const SEED_BATCH: usize = 64;
+/// Bound on seeds waiting in memory. On macOS getrandom 0.4.3 already
+/// splits reads into 256-byte getentropy calls. Keep just one such chunk.
+pub const SEED_BATCH: usize = if cfg!(target_os = "macos") { 8 } else { 64 };
 
 /// How candidates share entropy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,15 +224,16 @@ impl CandidateGenerator {
     fn wipe(&mut self) {
         self.forget_segment();
         self.input.as_mut_bytes().zeroize();
-        // `input` was just zeroed, so this overwrites the slot with the
-        // identity of an all-zero input, which holds no secret.
-        self.slot.derive_into(&self.input);
+        // Drop wipes the previous identity before the slot is reused.
+        self.slot = Self::blank();
     }
 }
 
 impl Drop for CandidateGenerator {
     fn drop(&mut self) {
-        self.wipe();
+        // CandidateInput and Identity wipe themselves on drop. Only the
+        // seed buffer needs our help. No replacement key pair is needed.
+        self.forget_segment();
     }
 }
 
@@ -300,10 +301,10 @@ mod tests {
     }
 
     #[test]
-    fn waiting_seeds_are_wiped_by_a_wipe_and_by_taking_the_winner() {
-        // `Drop` calls `wipe`.
+    fn forgetting_a_segment_and_taking_a_winner_wipe_waiting_seeds() {
+        // Drop forgets the segment before the other fields drop.
         let mut generator = mid_batch();
-        generator.wipe();
+        generator.forget_segment();
         assert_eq!(generator.seeds, NO_SEEDS);
         assert_eq!((generator.used, generator.filled), (0, 0));
         let mut generator = mid_batch();
@@ -396,7 +397,6 @@ mod tests {
 
     #[test]
     fn wipe_leaves_no_secret_in_any_buffer_or_the_slot() {
-        // `Drop` calls exactly this, so this is the test hook for the drop.
         let mut generator = Generator::new(Mode::Independent).unwrap();
         let source = Source::new(0x77);
         assert!(generator.next(&source).is_ok());
