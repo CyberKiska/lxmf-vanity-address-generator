@@ -8,13 +8,12 @@
 //! Go: cli_test.go, version_test.go, TestCLISignalsCancelAfterReadiness and
 //! TestClosedPipesSaveBeforeReportingDeliveryFailure (signals_unix_test.go).
 
-use std::fs;
 #[cfg(unix)]
-use std::io::{BufRead, BufReader, Read};
+pub mod common;
+
+use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-#[cfg(unix)]
-use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_lxmf-vanity");
 
@@ -268,34 +267,12 @@ fn a_signal_during_the_search_of_a_saving_run_exits_130_and_writes_nothing() {
     for signal in ["INT", "TERM", "HUP"] {
         let dir = Scratch::new(&format!("signal-{signal}"));
         let zeros = "0".repeat(32);
-        let mut child = command(
+        let cmd = command(
             &dir,
             &["--prefix", &zeros, "--workers", "1", "--out", "saved"],
-        )
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start the binary");
-        let mut stderr = BufReader::new(child.stderr.take().expect("stderr pipe"));
-        let mut line = String::new();
-        while line != "search started\n" {
-            line.clear();
-            let n = stderr.read_line(&mut line).expect("read stderr");
-            assert!(n > 0, "{signal}: stderr ended before `search started`");
-        }
-        let sent = Instant::now();
-        let status = Command::new("kill")
-            .arg(format!("-{signal}"))
-            .arg(child.id().to_string())
-            .status()
-            .expect("run kill");
-        assert!(status.success(), "kill -{signal} failed");
-        let mut rest = String::new();
-        stderr.read_to_string(&mut rest).expect("read stderr");
-        let out = child.wait_with_output().expect("wait");
-        assert!(sent.elapsed() < Duration::from_secs(5), "{signal}: slow");
-        assert_eq!(out.status.code(), Some(130), "{signal}: {rest}");
-        assert_eq!(out.stdout, b"Search failed: context canceled\n", "{signal}");
+        );
+        let (stdout, _) = common::cancel_after_readiness(cmd, signal);
+        assert_eq!(stdout, "Search failed: context canceled\n", "{signal}");
         assert!(dir.entries().is_empty(), "{signal}");
     }
 }
@@ -305,8 +282,7 @@ fn a_signal_during_the_search_of_a_saving_run_exits_130_and_writes_nothing() {
 #[test]
 fn closed_stdout_and_stderr_pipes_save_first_and_exit_3() {
     let dir = Scratch::new("closed");
-    let (reader, writer) = std::io::pipe().expect("pipe");
-    drop(reader);
+    let writer = common::closed_pipe();
     let status = command(&dir, &["--prefix", "f", "--workers", "1", "--out", "saved"])
         .stdout(Stdio::from(writer.try_clone().expect("clone")))
         .stderr(Stdio::from(writer))

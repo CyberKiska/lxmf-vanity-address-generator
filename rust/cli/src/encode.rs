@@ -74,21 +74,47 @@ fn encode(
     }
 }
 
+/// Append space for complete output groups. The fixed widths let LLVM
+/// vectorize the symbol maps without a table or a second output buffer.
+/// Only a final short input group needs the padding logic in `encode`.
+fn output_groups<const N: usize>(out: &mut Vec<u8>, count: usize) -> &mut [[u8; N]] {
+    let start = out.len();
+    out.resize(start + count * N, 0);
+    out[start..].as_chunks_mut::<N>().0
+}
+
 /// URL-safe Base64 with padding (Go `base64.URLEncoding`).
 pub(crate) fn base64url_into(out: &mut Vec<u8>, input: &[u8]) {
-    encode(input, out, 3, 4, 6, base64url_char);
+    let (groups, tail) = input.as_chunks::<3>();
+    for ([a, b, c], dest) in groups.iter().zip(output_groups::<4>(out, groups.len())) {
+        dest[0] = base64url_char(a >> 2);
+        dest[1] = base64url_char(((a & 3) << 4) | (b >> 4));
+        dest[2] = base64url_char(((b & 15) << 2) | (c >> 6));
+        dest[3] = base64url_char(c & 63);
+    }
+    encode(tail, out, 3, 4, 6, base64url_char);
 }
 
 /// Standard Base32 with padding (Go `base32.StdEncoding`).
 pub(crate) fn base32_into(out: &mut Vec<u8>, input: &[u8]) {
-    encode(input, out, 5, 8, 5, base32_char);
+    let (groups, tail) = input.as_chunks::<5>();
+    for ([a, b, c, d, e], dest) in groups.iter().zip(output_groups::<8>(out, groups.len())) {
+        dest[0] = base32_char(a >> 3);
+        dest[1] = base32_char(((a & 7) << 2) | (b >> 6));
+        dest[2] = base32_char((b >> 1) & 31);
+        dest[3] = base32_char(((b & 1) << 4) | (c >> 4));
+        dest[4] = base32_char(((c & 15) << 1) | (d >> 7));
+        dest[5] = base32_char((d >> 2) & 31);
+        dest[6] = base32_char(((d & 3) << 3) | (e >> 5));
+        dest[7] = base32_char(e & 31);
+    }
+    encode(tail, out, 5, 8, 5, base32_char);
 }
 
 /// Lowercase hex (Go `hex.EncodeToString`), for public data.
 pub(crate) fn hex_into(out: &mut Vec<u8>, input: &[u8]) {
-    for &b in input {
-        out.push(hex_char(b >> 4));
-        out.push(hex_char(b & 0xF));
+    for (&b, pair) in input.iter().zip(output_groups::<2>(out, input.len())) {
+        *pair = [hex_char(b >> 4), hex_char(b & 0xf)];
     }
 }
 
@@ -196,6 +222,28 @@ mod tests {
         assert!(e32.ends_with('=') && !e32.ends_with("=="));
         assert_eq!(decode(&e64, B64URL, 6), input);
         assert_eq!(decode(&e32, B32, 5), input);
+    }
+
+    #[test]
+    fn full_groups_and_tails_match_the_scalar_encoder_at_every_length() {
+        let bytes: [u8; 256] = core::array::from_fn(|i| (i as u8).wrapping_mul(137));
+        for n in 0..=bytes.len() {
+            let input = &bytes[..n];
+            let mut actual = b"prefix ".to_vec();
+            let mut expected = actual.clone();
+            base64url_into(&mut actual, input);
+            encode(input, &mut expected, 3, 4, 6, base64url_char);
+            assert_eq!(actual, expected, "base64url length {n}");
+            base32_into(&mut actual, input);
+            encode(input, &mut expected, 5, 8, 5, base32_char);
+            assert_eq!(actual, expected, "base32 length {n}");
+            hex_into(&mut actual, input);
+            for &b in input {
+                expected.push(HEX[usize::from(b >> 4)]);
+                expected.push(HEX[usize::from(b & 15)]);
+            }
+            assert_eq!(actual, expected, "hex length {n}");
+        }
     }
 
     #[test]

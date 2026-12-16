@@ -41,7 +41,7 @@ Not secret-dependent, and so not required to be constant time:
 ### When
 
 - Every Rust toolchain change (`rust-toolchain.toml`).
-- Every change in `Cargo.lock` of `curve25519-dalek`, `x25519-dalek`, `ed25519-dalek`, `sha2`,
+- Every change to the version or enabled features of `curve25519-dalek`, `x25519-dalek`, `ed25519-dalek`, `sha2`,
   `digest`, `block-buffer`, `hybrid-array`, `subtle` or `zeroize`.
 - Every change to `core/src/identity.rs`, `core/src/generator.rs`, `cli/src/encode.rs`,
   `cli/src/sidecar.rs`, the release profile, `RUSTFLAGS` or a target CPU setting.
@@ -110,10 +110,16 @@ governor and disable turbo if possible. Do not run it in a virtual machine, unde
 shared CI runner. From `rust/`:
 
 ```bash
-cargo run --release --locked -p lxmf-vanity-ct-timing
+cargo tree --locked -p lxmf-vanity-cli -p lxmf-vanity-ct-timing -e features -i subtle
+cargo build --release --locked -p lxmf-vanity-cli -p lxmf-vanity-ct-timing
+./target/release/ct_timing
 ```
 
-It takes under a minute. It times X25519 base multiplication, Ed25519 key generation and the export
+Check that the tree includes `core_hint_black_box`. Build both packages in one invocation so
+Cargo unifies their dependency features. Running the timing package alone with `cargo run -p`
+would select the default barrier through the transitive dependencies.
+
+The tool times X25519 base multiplication, Ed25519 key generation and the export
 encoders on a fixed input against random inputs (10^6 measurements each) and reports Welch's `|t|`.
 It fails above 10, and also fails if its deliberately leaky control is *not* detected. Run it three
 times. A failure that repeats is a finding to investigate; one that does not repeat is noise, but
@@ -318,6 +324,61 @@ below the clock's resolution of about 42 ns that do not show up in the mean of m
   ones described above. No branch or indexed access differs.
 - **Not run:** timing on Linux, and anything on x86-64 hardware.
 
+### Inline Choice barrier and grouped encoding, 2026-12-12
+
+Source `e9d598f`, rustc 1.100.1, LLVM 23.1.5, same locked versions as above.
+The workspace enables `subtle` 2.6.1's `core_hint_black_box` feature. Both barriers
+are best effort. This change requires a fresh review on compiler or feature changes.
+Run and inspected by Codex with AI subagents. **Independent maintainer review and
+release sign-off remain pending.** These are candidate records for that review.
+
+| Profiling target | Branch | Loop | Indexed | Indirect | Call |
+|---|---:|---:|---:|---:|---:|
+| aarch64-apple-darwin | 57 | 35 | 16 | 2 | 112 |
+| x86_64-unknown-linux-gnu | 71 | 40 | 113 | 6 | 132 |
+| aarch64-unknown-linux-gnu | 62 | 43 | 15 | 2 | 122 |
+| x86_64-unknown-linux-musl | 71 | 40 | 113 | 21 | 117 |
+| aarch64-unknown-linux-musl | 62 | 43 | 15 | 2 | 122 |
+
+The three `--target` builds and both musl images used the procedure above, including
+the release linker options for musl. The following checks cover the changed sites.
+
+- The inline barrier spills a byte to a fixed stack offset and reloads it.
+  In `Scalar52::sub` the final borrow becomes a mask via negation, then AND and
+  addition. The lookup still visits eight consecutive 120-byte entries. The
+  secret digit controls the mask. The scan counter controls the loop and loads.
+- `ct_eq_all` has four fixed 32-byte loops and two unrolled 16-byte comparisons.
+  The new indexed loads use the loop counters. Read-back compares the public
+  number of bytes. Both accumulate equality through the end.
+- Complete export groups use fixed-width loads, shifts, masks and stores. The
+  AArch64 NEON `tbl` instructions shuffle registers with constant index vectors.
+  The x86-64 path also uses SIMD. Group and tail counts, capacity, padding and
+  the export option are public. Hex and JSON paths process public data.
+- Worker control flow uses the reservation, segment and refill counts, the stop
+  flag, the public address match, panic state and result discriminants. Indirect
+  entropy calls use the source vtable. The smaller macOS buffer uses the same
+  bounds check. On exit the seed array is cleared and the input and slot drop
+  in place. On failure the old slot is wiped before replacement.
+- Allocation, bounds and error paths use lengths or status. The additional 15
+  indirect calls on x86-64 musl resolve to memcpy (9) and memset (6) with fixed
+  or public lengths. Both AArch64 Linux records have the same counts per entry.
+- On macOS, selected instruction sequences for scalar reduction, table scan,
+  comparison, read-back and the grouped encoder loops also matched the stripped
+  release build after normalizing branch targets. Windows x64 and ARM64 checks
+  covered the corresponding sites in release COFF objects before linking only.
+
+The joint CLI and timing build ran on an M3 Max, macOS 27.2.1, normal power mode,
+on battery with the desktop active. Repeat on idle hardware on mains before release.
+Three runs of 1,000,000 measurements passed. Maximum absolute Welch t over all
+crops follows. The control must exceed 10. No Linux or Windows timing was run.
+
+| Operation | Run 1 | Run 2 | Run 3 |
+|---|---:|---:|---:|
+| Control | 7719.56 | 6627.41 | 8992.97 |
+| X25519 | 1.62 | 2.45 | 1.03 |
+| Ed25519 | 1.97 | 1.49 | 2.04 |
+| Export encoders, 16 repetitions | 2.32 | 0.74 | 1.36 |
+
 ## Reviewed generated code
 
 Read by `scripts/check_asm_patterns.py`. Each line is `count | kind | instruction or callee |
@@ -326,141 +387,151 @@ source file | function`. Change a block only after reviewing the difference (see
 ### aarch64-apple-darwin
 
 ```ct-baseline aarch64-apple-darwin
+1 | branch | b.eq | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
+1 | branch | b.hi | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::encode::hex_into
 1 | branch | b.hi | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
+1 | branch | b.hs | cli/src/encode.rs | lxmf_vanity::encode::hex_into
 1 | branch | b.hs | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | branch | b.lo | library/core/src/iter/range.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | branch | b.lo | library/core/src/slice/index.rs | lxmf_vanity::encode::hex_into
 1 | branch | b.ls | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | branch | b.ls | library/alloc/src/vec/mod.rs | lxmf_vanity::encode::hex_into
 1 | branch | b.ne | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | branch | b.ne | curve25519-dalek-5.1.0/src/backend/serial/u64/field.rs | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow2k
 1 | branch | b.ne | library/core/src/iter/range.rs | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
 1 | branch | cbnz | core/src/generator.rs | lxmf_vanity::run::run
 1 | branch | cbnz | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | branch | cbnz | library/core/src/iter/range.rs | lxmf_vanity::encode::hex_into
 1 | branch | cbz | cli/src/sidecar.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | branch | cbz | core/src/generator.rs | lxmf_vanity::run::run
 1 | branch | cbz | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | branch | cbz | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
+1 | branch | cbz | library/core/src/iter/range.rs | lxmf_vanity::encode::hex_into
+1 | branch | tbnz | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
 1 | branch | tbnz | library/core/src/iter/traits/iterator.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 1 | branch | tbz | library/core/src/iter/traits/iterator.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 1 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | <lxmf_vanity::search::SearchError as alloc::string::SpecToString>::spec_to_string
+1 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | lxmf_vanity::encode::hex_into
 1 | call | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501 | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
 1 | call | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501 | - | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from
 1 | call | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow2k | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
 1 | call | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow2k | - | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from
 1 | call | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
 1 | call | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base | - | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from
+1 | call | <lxmf_vanity_core::generator::CandidateGenerator>::blank | - | <lxmf_vanity_core::generator::CandidateGenerator>::fail
+1 | call | <lxmf_vanity_core::generator::CandidateGenerator>::fail | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | call | <lxmf_vanity_core::identity::Identity>::ct_eq_all | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | <lxmf_vanity_core::generator::CandidateGenerator>::blank
-1 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | <lxmf_vanity_core::generator::CandidateGenerator>::wipe
 1 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | <lxmf_vanity_core::identity::Identity>::from_file_bytes
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | <lxmf_vanity_core::generator::CandidateGenerator>::blank
-1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | <lxmf_vanity_core::generator::CandidateGenerator>::wipe
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | <lxmf_vanity_core::identity::Identity>::from_file_bytes
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
-1 | call | _bzero | - | <lxmf_vanity_core::generator::CandidateGenerator>::wipe
-1 | call | _bzero | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | call | _bzero | - | lxmf_vanity::encode::hex_into
+1 | call | _memcpy | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | call | core::panicking::panic_bounds_check | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 1 | call | core::panicking::panic_bounds_check | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | call | core::panicking::panic_const::panic_const_add_overflow | - | lxmf_vanity::encode::hex_into
+1 | call | core::slice::index::slice_index_fail | - | lxmf_vanity::encode::hex_into
 1 | call | lxmf_vanity::goquote::quote_into | - | lxmf_vanity::sidecar::write_public_identity_info
 1 | call | lxmf_vanity::sidecar::write_public_identity_info | - | <lxmf_vanity::output::OutputTarget>::save_identity
-1 | call | subtle::black_box::<u8> | - | <lxmf_vanity::output::OutputTarget>::verify_owned
-1 | indexed | ldrb | cli/src/encode.rs | lxmf_vanity::run::run
-1 | loop | b.eq | library/core/src/slice/index.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | loop | b.eq | cli/src/output/persist.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | b.ge | cli/src/output/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 1 | loop | b.hi | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
-1 | loop | b.hi | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::run::run
 1 | loop | b.hi | library/core/src/intrinsics/mod.rs | lxmf_vanity::run::run
-1 | loop | b.hi | library/core/src/num/mod.rs | lxmf_vanity::run::run
-1 | loop | b.hs | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | loop | b.hs | library/core/src/slice/index.rs | lxmf_vanity::jsonw::push_string
 1 | loop | b.lo | cli/src/jsonw.rs | lxmf_vanity::jsonw::push_string
-1 | loop | b.ls | library/core/src/slice/index.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | loop | b.lo | library/core/src/iter/adapters/zip.rs | lxmf_vanity::jsonw::push_string
+1 | loop | b.ls | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | loop | b.ls | library/core/src/ops/range.rs | lxmf_vanity::run::run
 1 | loop | b.ne | cli/src/jsonw.rs | lxmf_vanity::jsonw::push_string
 1 | loop | b.ne | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
-1 | loop | b.ne | library/alloc/src/vec/mod.rs | lxmf_vanity::jsonw::push_string
-1 | loop | b.ne | library/alloc/src/vec/mod.rs | lxmf_vanity::run::run
-1 | loop | b.ne | library/core/src/intrinsics/mod.rs | lxmf_vanity::run::run
 1 | loop | b.ne | library/core/src/iter/adapters/zip.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
+1 | loop | b.ne | library/core/src/iter/adapters/zip.rs | lxmf_vanity::jsonw::push_string
+1 | loop | b.ne | library/std/src/sync/once_lock.rs | lxmf_vanity::run::run
+1 | loop | b.ne | library/std/src/sync/once_lock.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | cbnz | cli/src/jsonw.rs | lxmf_vanity::jsonw::push_string
+1 | loop | cbnz | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | cbnz | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | loop | cbnz | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::run::run
 1 | loop | cbnz | library/core/src/num/uint_macros.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
-1 | loop | cbz | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | loop | cbnz | library/core/src/slice/iter/macros.rs | lxmf_vanity::jsonw::push_string
+1 | loop | cbz | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | cbz | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
-1 | loop | cbz | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::run::run
-1 | loop | cbz | library/core/src/num/mod.rs | lxmf_vanity::run::run
 1 | loop | cbz | library/core/src/time.rs | lxmf_vanity::run::run
+1 | loop | tbnz | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | loop | tbnz | library/core/src/iter/adapters/zip.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | tbnz | library/std/src/sync/once_lock.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | tbz | cli/src/output/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
-1 | loop | tbz | library/core/src/option.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
-10 | branch | b.eq | library/alloc/src/vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 10 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501
-171 | call | subtle::black_box::<u8> | - | <lxmf_vanity_core::identity::Identity>::ct_eq_all
-18 | call | <alloc::raw_vec::RawVec<u8>>::grow_one | - | lxmf_vanity::sidecar::write_public_identity_info
+2 | branch | b.eq | library/alloc/src/vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 2 | branch | b.eq | library/core/src/iter/range.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 2 | branch | b.hs | curve25519-dalek-5.1.0/src/edwards.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
+2 | branch | b.hs | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
 2 | branch | b.ne | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 2 | branch | b.ne | library/core/src/slice/iter/macros.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 2 | branch | tbnz | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from
 2 | call | <&curve25519_dalek::edwards::EdwardsPoint as core::ops::arith::Add<&curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::add | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 2 | call | <alloc::raw_vec::RawVec<u8>>::grow_one | - | <lxmf_vanity::output::OutputTarget>::save_identity
+2 | call | <alloc::raw_vec::RawVec<u8>>::grow_one | - | lxmf_vanity::sidecar::write_public_identity_info
 2 | call | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 2 | call | <lxmf_vanity_core::generator::CandidateGenerator>::blank | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
-2 | call | <lxmf_vanity_core::generator::CandidateGenerator>::wipe | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | lxmf_vanity::startup_checks
 2 | call | _bzero | - | <lxmf_vanity::output::OutputTarget>::save_identity
-2 | call | _memcpy | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
-2 | call | subtle::black_box::<u8> | - | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
-2 | call | subtle::black_box::<u8> | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
 2 | indexed | ldrb | curve25519-dalek-5.1.0/src/edwards.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 2 | indexed | strb | library/core/src/ptr/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 2 | indexed | strb | library/core/src/ptr/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 2 | indexed | strb | library/core/src/ptr/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 2 | indirect | blr | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
-2 | loop | b.eq | library/core/src/ptr/mod.rs | lxmf_vanity::run::run
-2 | loop | b.ne | library/alloc/src/vec/mod.rs | lxmf_vanity::public_result::push_hex_field
-2 | loop | b.ne | library/std/src/sync/once_lock.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | loop | cbnz | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
-2 | loop | cbnz | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::run::run
+2 | loop | tbz | library/core/src/option.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 21 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
-3 | branch | b.hi | cli/src/encode.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 3 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <&curve25519_dalek::edwards::EdwardsPoint as core::ops::arith::Add<&curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::add
 3 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
 3 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | lxmf_vanity::startup_checks
+3 | loop | b.ne | library/core/src/iter/adapters/zip.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+4 | branch | b.ne | library/core/src/iter/adapters/zip.rs | <lxmf_vanity_core::identity::Identity>::ct_eq_all
+4 | branch | b.ne | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
 4 | call | <curve25519_dalek::backend::serial::curve_models::ProjectivePoint>::double | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 5 | branch | b.ne | library/core/src/iter/range.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
-6 | indexed | ldrb | cli/src/encode.rs | lxmf_vanity::sidecar::write_public_identity_info
 7 | branch | b.ls | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 7 | call | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow2k | - | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501
-7 | loop | b.ne | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
-8 | branch | b.eq | library/core/src/slice/iter/macros.rs | lxmf_vanity::sidecar::write_public_identity_info
-8 | branch | b.ls | cli/src/encode.rs | <lxmf_vanity::output::OutputTarget>::save_identity
-8 | branch | b.ne | library/alloc/src/vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 8 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | lxmf_vanity::sidecar::write_public_identity_info
-9 | loop | b.ne | library/core/src/slice/iter/macros.rs | lxmf_vanity::jsonw::push_string
+8 | call | lxmf_vanity::encode::hex_into | - | lxmf_vanity::sidecar::write_public_identity_info
+8 | indexed | ldrb | subtle-2.6.1/src/lib.rs | <lxmf_vanity_core::identity::Identity>::ct_eq_all
 ```
 
 ### x86_64-unknown-linux-gnu
 
 ```ct-baseline x86_64-unknown-linux-gnu
+1 | branch | ja | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::encode::hex_into
 1 | branch | ja | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 1 | branch | ja | library/core/src/slice/index.rs | sha2::sha512::x86_avx2::compress
 1 | branch | jae | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | branch | jae | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
+1 | branch | jb | cli/src/encode.rs | lxmf_vanity::encode::hex_into
 1 | branch | jb | library/core/src/iter/range.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | branch | jb | library/core/src/slice/index.rs | lxmf_vanity::encode::hex_into
 1 | branch | jb | library/core/src/slice/index.rs | sha2::sha512::x86_avx2::compress
 1 | branch | jbe | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | branch | jbe | library/alloc/src/vec/mod.rs | lxmf_vanity::encode::hex_into
 1 | branch | je | cli/src/sidecar.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | branch | je | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | branch | je | library/core/src/iter/range.rs | lxmf_vanity::encode::hex_into
 1 | branch | je | library/core/src/iter/traits/iterator.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 1 | branch | je | library/core/src/num/uint_macros.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
-1 | branch | je | library/core/src/slice/iter/macros.rs | lxmf_vanity::run::run
 1 | branch | jne | curve25519-dalek-5.1.0/src/backend/serial/u64/field.rs | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow2k
 1 | branch | jne | library/core/src/iter/range.rs | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
+1 | branch | jne | library/core/src/iter/range.rs | lxmf_vanity::encode::hex_into
 1 | branch | jne | library/core/src/iter/range.rs | sha2::sha512::x86_avx2::compress
 1 | branch | jne | library/core/src/iter/traits/iterator.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 1 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | <lxmf_vanity::search::SearchError as alloc::string::SpecToString>::spec_to_string
+1 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | lxmf_vanity::encode::hex_into
 1 | call | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501 | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
 1 | call | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501 | - | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from
 1 | call | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow2k | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
@@ -468,154 +539,165 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | call | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
 1 | call | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base | - | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from
 1 | call | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
+1 | call | <lxmf_vanity_core::generator::CandidateGenerator>::blank | - | <lxmf_vanity_core::generator::CandidateGenerator>::fail
+1 | call | <lxmf_vanity_core::generator::CandidateGenerator>::fail | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | call | <lxmf_vanity_core::identity::Identity>::ct_eq_all | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | <lxmf_vanity_core::generator::CandidateGenerator>::blank
-1 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | <lxmf_vanity_core::generator::CandidateGenerator>::wipe
 1 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | <lxmf_vanity_core::identity::Identity>::from_file_bytes
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | <lxmf_vanity_core::generator::CandidateGenerator>::blank
-1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | <lxmf_vanity_core::generator::CandidateGenerator>::wipe
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | <lxmf_vanity_core::identity::Identity>::from_file_bytes
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | call | core::panicking::panic_bounds_check | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 1 | call | core::panicking::panic_bounds_check | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | call | core::panicking::panic_const::panic_const_add_overflow | - | lxmf_vanity::encode::hex_into
+1 | call | core::slice::index::slice_index_fail | - | lxmf_vanity::encode::hex_into
 1 | call | core::slice::index::slice_index_fail | - | sha2::sha512::x86_avx2::compress
 1 | call | lxmf_vanity::goquote::quote_into | - | lxmf_vanity::sidecar::write_public_identity_info
 1 | call | lxmf_vanity::sidecar::write_public_identity_info | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | memcpy | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | memcpy | - | <lxmf_vanity_core::generator::CandidateGenerator>::blank
-1 | call | memset | - | <lxmf_vanity_core::generator::CandidateGenerator>::wipe
-1 | call | memset | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | call | memcpy | - | <lxmf_vanity_core::generator::CandidateGenerator>::fail
+1 | call | memset | - | <lxmf_vanity_core::generator::CandidateGenerator>::fail
+1 | call | memset | - | lxmf_vanity::encode::hex_into
 1 | call | sha2::sha256::shani_cpuid::init_get::init_inner | - | sha2::sha256::compress256
 1 | call | sha2::sha256::x86_sha::compress | - | sha2::sha256::compress256
 1 | call | sha2::sha512::avx2_cpuid::init_get::init_inner | - | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
 1 | call | sha2::sha512::x86_avx2::compress | - | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
-1 | call | subtle::black_box::<u8> | - | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
-1 | call | subtle::black_box::<u8> | - | <lxmf_vanity::output::OutputTarget>::verify_owned
-1 | call | subtle::black_box::<u8> | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
 1 | indexed | cmpb | subtle-2.6.1/src/lib.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
+1 | indexed | movd | cli/src/encode.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | indexed | movdqu | cli/src/encode.rs | lxmf_vanity::encode::hex_into
+1 | indexed | movq | cli/src/encode.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | indexed | movq | cli/src/encode.rs | lxmf_vanity::encode::hex_into
 1 | indexed | movq | subtle-2.6.1/src/lib.rs | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
-1 | indexed | movzbl | cli/src/encode.rs | lxmf_vanity::public_result::push_hex_field
-1 | indexed | movzbl | cli/src/encode.rs | lxmf_vanity::run::run
+1 | indexed | movzbl | cli/src/encode.rs | lxmf_vanity::encode::hex_into
 1 | indexed | movzbl | subtle-2.6.1/src/lib.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 1 | indexed | vmovdqa | sha2-0.11.1/src/sha512/x86_avx2.rs | sha2::sha512::x86_avx2::compress
 1 | indexed | vpaddq | library/core/src/../../stdarch/crates/core_arch/src/x86/sse2.rs | sha2::sha512::x86_avx2::compress
 1 | loop | ja | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | ja | library/core/src/intrinsics/mod.rs | lxmf_vanity::run::run
 1 | loop | ja | library/core/src/option.rs | lxmf_vanity::run::run
-1 | loop | jae | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | jb | cli/src/jsonw.rs | lxmf_vanity::jsonw::push_string
+1 | loop | jb | library/core/src/iter/adapters/zip.rs | lxmf_vanity::jsonw::push_string
+1 | loop | jbe | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | je | cli/src/output/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
+1 | loop | je | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | je | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | je | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 1 | loop | je | library/core/src/num/mod.rs | lxmf_vanity::run::run
-1 | loop | je | library/core/src/option.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
-1 | loop | je | library/core/src/slice/iter/macros.rs | lxmf_vanity::public_result::push_hex_field
 1 | loop | je | library/core/src/slice/iter/macros.rs | lxmf_vanity::run::run
 1 | loop | je | library/core/src/time.rs | lxmf_vanity::run::run
+1 | loop | je | library/std/src/panicking.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | jg | library/core/src/ptr/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | jge | cli/src/output/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 1 | loop | jne | cli/src/jsonw.rs | lxmf_vanity::jsonw::push_string
 1 | loop | jne | cli/src/run.rs | lxmf_vanity::run::run
-1 | loop | jne | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | jne | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | jne | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
-1 | loop | jne | library/alloc/src/vec/mod.rs | lxmf_vanity::public_result::push_hex_field
-1 | loop | jne | library/alloc/src/vec/mod.rs | lxmf_vanity::run::run
 1 | loop | jne | library/core/src/iter/adapters/zip.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
+1 | loop | jne | library/core/src/result.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 1 | loop | jo | library/core/src/intrinsics/mod.rs | lxmf_vanity::run::run
 1 | loop | js | library/core/src/intrinsics/mod.rs | lxmf_vanity::run::run
-10 | branch | je | library/alloc/src/vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 10 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501
-12 | branch | jne | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
-14 | call | <alloc::raw_vec::RawVec<u8>>::grow_one | - | <lxmf_vanity::output::OutputTarget>::save_identity
 15 | indexed | movups | library/core/src/ptr/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
-16 | branch | je | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
-171 | call | subtle::black_box::<u8> | - | <lxmf_vanity_core::identity::Identity>::ct_eq_all
-18 | call | <alloc::raw_vec::RawVec<u8>>::grow_one | - | lxmf_vanity::sidecar::write_public_identity_info
-18 | indexed | movb | library/core/src/ptr/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
-19 | indexed | movb | library/core/src/ptr/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
-2 | branch | ja | cli/src/encode.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 2 | branch | jae | curve25519-dalek-5.1.0/src/edwards.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 2 | branch | jb | library/core/src/slice/iter/macros.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
+2 | branch | je | library/alloc/src/vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
+2 | branch | je | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
 2 | branch | je | library/core/src/iter/range.rs | sha2::sha512::x86_avx2::compress
-2 | branch | je | library/core/src/slice/iter.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 2 | branch | je | library/core/src/slice/iter/macros.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 2 | branch | jne | core/src/generator.rs | lxmf_vanity::run::run
+2 | branch | jne | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+2 | branch | jne | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
 2 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from
 2 | call | <&curve25519_dalek::edwards::EdwardsPoint as core::ops::arith::Add<&curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::add | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
+2 | call | <alloc::raw_vec::RawVec<u8>>::grow_one | - | <lxmf_vanity::output::OutputTarget>::save_identity
+2 | call | <alloc::raw_vec::RawVec<u8>>::grow_one | - | lxmf_vanity::sidecar::write_public_identity_info
 2 | call | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 2 | call | <lxmf_vanity_core::generator::CandidateGenerator>::blank | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | lxmf_vanity::startup_checks
 2 | call | memcpy | - | lxmf_vanity::startup_checks
 2 | call | memset | - | <lxmf_vanity::output::OutputTarget>::save_identity
-2 | call | subtle::black_box::<u8> | - | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
+2 | call | memset | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | indexed | addb | curve25519-dalek-5.1.0/src/scalar.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
+2 | indexed | movb | cli/src/encode.rs | lxmf_vanity::encode::hex_into
+2 | indexed | movb | cli/src/encode.rs | lxmf_vanity::jsonw::push_string
+2 | indexed | movb | library/core/src/ptr/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 2 | indexed | movups | core/src/identity.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | indexed | movups | library/core/src/ptr/mod.rs | <lxmf_vanity::search::SearchError as alloc::string::SpecToString>::spec_to_string
 2 | indexed | movzbl | curve25519-dalek-5.1.0/src/edwards.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 2 | indirect | callq | library/core/src/mem/mod.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | loop | ja | library/core/src/num/mod.rs | lxmf_vanity::run::run
+2 | loop | je | library/core/src/option.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | loop | je | library/core/src/ptr/mod.rs | lxmf_vanity::run::run
+2 | loop | jne | library/std/src/sync/once_lock.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 21 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
-3 | branch | jbe | library/core/src/slice/index.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 3 | branch | je | library/core/src/iter/range.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
-3 | branch | je | library/core/src/slice/index.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 3 | branch | je | sha2-0.11.1/src/sha256.rs | sha2::sha256::compress256
 3 | branch | je | sha2-0.11.1/src/sha512.rs | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
 3 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <&curve25519_dalek::edwards::EdwardsPoint as core::ops::arith::Add<&curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::add
 3 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
-3 | call | <lxmf_vanity_core::generator::CandidateGenerator>::wipe | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 3 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | lxmf_vanity::startup_checks
 3 | call | sha2::sha256::compress256 | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
 3 | indexed | addq | library/core/src/num/uint_macros.rs | sha2::sha512::x86_avx2::compress
+3 | indexed | movb | library/core/src/ptr/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 3 | indexed | movl | library/core/src/ptr/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
-3 | loop | jne | library/std/src/sync/once_lock.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+3 | loop | jne | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 32 | indexed | movb | library/core/src/ptr/mod.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 4 | branch | jne | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+4 | branch | jne | library/core/src/iter/adapters/zip.rs | <lxmf_vanity_core::identity::Identity>::ct_eq_all
 4 | branch | jne | library/core/src/iter/range.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 4 | branch | jne | library/core/src/slice/iter/macros.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 4 | call | <curve25519_dalek::backend::serial::curve_models::ProjectivePoint>::double | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 4 | call | memcpy | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
+4 | indexed | cmpb | subtle-2.6.1/src/lib.rs | <lxmf_vanity_core::identity::Identity>::ct_eq_all
 4 | indexed | movb | curve25519-dalek-5.1.0/src/scalar.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
+4 | indexed | movzbl | subtle-2.6.1/src/lib.rs | <lxmf_vanity_core::identity::Identity>::ct_eq_all
 4 | indirect | callq | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 5 | indexed | movups | library/core/src/ptr/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+5 | loop | jne | library/core/src/iter/adapters/zip.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 7 | branch | jbe | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 7 | call | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow2k | - | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501
 7 | indexed | movdqu | subtle-2.6.1/src/lib.rs | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
-7 | indexed | movzbl | cli/src/encode.rs | lxmf_vanity::sidecar::write_public_identity_info
-8 | branch | jbe | cli/src/encode.rs | <lxmf_vanity::output::OutputTarget>::save_identity
-8 | branch | je | library/core/src/slice/iter/macros.rs | lxmf_vanity::sidecar::write_public_identity_info
-8 | branch | jne | library/alloc/src/vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 8 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | lxmf_vanity::sidecar::write_public_identity_info
-9 | loop | jne | library/core/src/slice/iter/macros.rs | lxmf_vanity::jsonw::push_string
+8 | call | lxmf_vanity::encode::hex_into | - | lxmf_vanity::sidecar::write_public_identity_info
+9 | indexed | movdqu | cli/src/encode.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 ```
 
 ### aarch64-unknown-linux-gnu
 
 ```ct-baseline aarch64-unknown-linux-gnu
-1 | branch | b.hi | cli/src/encode.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | branch | b.eq | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
+1 | branch | b.hi | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::encode::hex_into
 1 | branch | b.hi | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
+1 | branch | b.hs | cli/src/encode.rs | lxmf_vanity::encode::hex_into
 1 | branch | b.hs | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | branch | b.lo | library/core/src/iter/range.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | branch | b.lo | library/core/src/slice/index.rs | lxmf_vanity::encode::hex_into
 1 | branch | b.ls | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | branch | b.ls | library/alloc/src/vec/mod.rs | lxmf_vanity::encode::hex_into
 1 | branch | b.ne | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | branch | b.ne | curve25519-dalek-5.1.0/src/backend/serial/u64/field.rs | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow2k
 1 | branch | b.ne | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | branch | b.ne | library/core/src/iter/range.rs | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
 1 | branch | cbnz | core/src/generator.rs | lxmf_vanity::run::run
 1 | branch | cbnz | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | branch | cbnz | library/core/src/iter/range.rs | lxmf_vanity::encode::hex_into
 1 | branch | cbz | cli/src/sidecar.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | branch | cbz | core/src/generator.rs | lxmf_vanity::run::run
 1 | branch | cbz | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | branch | cbz | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
+1 | branch | cbz | library/core/src/iter/range.rs | lxmf_vanity::encode::hex_into
 1 | branch | cbz | sha2-0.11.1/src/sha512.rs | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
+1 | branch | tbnz | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
 1 | branch | tbnz | library/core/src/iter/traits/iterator.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 1 | branch | tbz | library/core/src/iter/traits/iterator.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 1 | branch | tbz | sha2-0.11.1/src/sha256.rs | sha2::sha256::compress256
 1 | call | <alloc::raw_vec::RawVec<u8>>::grow_one | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | <lxmf_vanity::search::SearchError as alloc::string::SpecToString>::spec_to_string
+1 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | lxmf_vanity::encode::hex_into
 1 | call | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501 | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
 1 | call | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501 | - | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from
 1 | call | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow2k | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
@@ -623,125 +705,130 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | call | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
 1 | call | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base | - | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from
 1 | call | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
+1 | call | <lxmf_vanity_core::generator::CandidateGenerator>::blank | - | <lxmf_vanity_core::generator::CandidateGenerator>::fail
+1 | call | <lxmf_vanity_core::generator::CandidateGenerator>::fail | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | call | <lxmf_vanity_core::identity::Identity>::ct_eq_all | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | <lxmf_vanity_core::generator::CandidateGenerator>::blank
-1 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | <lxmf_vanity_core::generator::CandidateGenerator>::wipe
 1 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | <lxmf_vanity_core::identity::Identity>::from_file_bytes
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | <lxmf_vanity_core::generator::CandidateGenerator>::blank
-1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | <lxmf_vanity_core::generator::CandidateGenerator>::wipe
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | <lxmf_vanity_core::identity::Identity>::from_file_bytes
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | call | core::fmt::write | - | <lxmf_vanity::search::SearchError as alloc::string::SpecToString>::spec_to_string
 1 | call | core::panicking::panic_bounds_check | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 1 | call | core::panicking::panic_bounds_check | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | call | core::panicking::panic_const::panic_const_add_overflow | - | lxmf_vanity::encode::hex_into
+1 | call | core::slice::index::slice_index_fail | - | lxmf_vanity::encode::hex_into
 1 | call | getauxval | - | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
 1 | call | getauxval | - | sha2::sha256::compress256
 1 | call | lxmf_vanity::goquote::quote_into | - | lxmf_vanity::sidecar::write_public_identity_info
 1 | call | lxmf_vanity::sidecar::write_public_identity_info | - | <lxmf_vanity::output::OutputTarget>::save_identity
-1 | call | memset | - | <lxmf_vanity_core::generator::CandidateGenerator>::wipe
+1 | call | memset | - | <lxmf_vanity_core::generator::CandidateGenerator>::fail
+1 | call | memset | - | lxmf_vanity::encode::hex_into
+1 | call | memset | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | call | sha2::sha256::aarch64_sha2::compress | - | sha2::sha256::compress256
 1 | call | sha2::sha512::aarch64_sha3::compress | - | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
-1 | call | subtle::black_box::<u8> | - | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
-1 | call | subtle::black_box::<u8> | - | <lxmf_vanity::output::OutputTarget>::verify_owned
-1 | call | subtle::black_box::<u8> | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
-1 | indexed | ldrb | cli/src/encode.rs | lxmf_vanity::run::run
 1 | indexed | strb | library/core/src/ptr/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
-1 | loop | b.eq | library/core/src/slice/index.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | loop | b.eq | cli/src/output/persist.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | b.ge | cli/src/output/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 1 | loop | b.ge | library/core/src/ptr/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
-1 | loop | b.hi | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | b.hi | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::run::run
 1 | loop | b.hi | library/core/src/intrinsics/mod.rs | lxmf_vanity::run::run
-1 | loop | b.hs | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | loop | b.hs | library/core/src/slice/index.rs | lxmf_vanity::jsonw::push_string
 1 | loop | b.lo | cli/src/jsonw.rs | lxmf_vanity::jsonw::push_string
-1 | loop | b.ls | library/core/src/ops/range.rs | lxmf_vanity::run::run
-1 | loop | b.ls | library/core/src/slice/index.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | loop | b.lo | library/core/src/iter/adapters/zip.rs | lxmf_vanity::jsonw::push_string
+1 | loop | b.ls | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | b.ne | cli/src/jsonw.rs | lxmf_vanity::jsonw::push_string
 1 | loop | b.ne | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
-1 | loop | b.ne | library/alloc/src/vec/mod.rs | lxmf_vanity::jsonw::push_string
 1 | loop | b.ne | library/core/src/iter/adapters/zip.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
+1 | loop | b.ne | library/core/src/iter/adapters/zip.rs | lxmf_vanity::jsonw::push_string
+1 | loop | b.ne | library/std/src/sync/once_lock.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | cbnz | cli/src/jsonw.rs | lxmf_vanity::jsonw::push_string
+1 | loop | cbnz | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | cbnz | library/alloc/src/boxed.rs | lxmf_vanity::run::run
 1 | loop | cbnz | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | cbnz | library/core/src/num/uint_macros.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
-1 | loop | cbz | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | loop | cbnz | library/core/src/slice/iter/macros.rs | lxmf_vanity::jsonw::push_string
+1 | loop | cbz | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | cbz | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 1 | loop | cbz | library/core/src/time.rs | lxmf_vanity::run::run
+1 | loop | tbnz | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | loop | tbnz | library/core/src/iter/adapters/zip.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | tbnz | library/std/src/sync/once_lock.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | tbz | cli/src/output/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
-1 | loop | tbz | library/core/src/option.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
-10 | branch | b.eq | library/alloc/src/vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
-10 | branch | b.ls | cli/src/encode.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 10 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501
-11 | loop | b.ne | library/core/src/slice/iter/macros.rs | lxmf_vanity::jsonw::push_string
-171 | call | subtle::black_box::<u8> | - | <lxmf_vanity_core::identity::Identity>::ct_eq_all
-18 | call | <alloc::raw_vec::RawVec<u8>>::grow_one | - | lxmf_vanity::sidecar::write_public_identity_info
+2 | branch | b.eq | library/alloc/src/vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 2 | branch | b.eq | library/core/src/iter/range.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 2 | branch | b.eq | sha2-0.11.1/src/sha256.rs | sha2::sha256::compress256
 2 | branch | b.eq | sha2-0.11.1/src/sha512.rs | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
 2 | branch | b.hs | curve25519-dalek-5.1.0/src/edwards.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
+2 | branch | b.hs | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
 2 | branch | b.ne | library/core/src/slice/iter/macros.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 2 | branch | tbnz | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from
 2 | call | <&curve25519_dalek::edwards::EdwardsPoint as core::ops::arith::Add<&curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::add | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
+2 | call | <alloc::raw_vec::RawVec<u8>>::grow_one | - | lxmf_vanity::sidecar::write_public_identity_info
 2 | call | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 2 | call | <lxmf_vanity_core::generator::CandidateGenerator>::blank | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
-2 | call | <lxmf_vanity_core::generator::CandidateGenerator>::wipe | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | lxmf_vanity::startup_checks
 2 | call | memcpy | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | call | memset | - | <lxmf_vanity::output::OutputTarget>::save_identity
-2 | call | subtle::black_box::<u8> | - | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
 2 | indexed | ldrb | curve25519-dalek-5.1.0/src/edwards.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 2 | indexed | strb | library/core/src/ptr/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 2 | indexed | strb | library/core/src/ptr/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 2 | indirect | blr | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | loop | b.eq | library/core/src/slice/iter/macros.rs | lxmf_vanity::run::run
 2 | loop | b.hi | library/core/src/option.rs | lxmf_vanity::run::run
-2 | loop | b.ne | library/alloc/src/vec/mod.rs | lxmf_vanity::public_result::push_hex_field
-2 | loop | b.ne | library/alloc/src/vec/mod.rs | lxmf_vanity::run::run
-2 | loop | b.ne | library/std/src/sync/once_lock.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | loop | cbnz | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 2 | loop | cbnz | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::run::run
+2 | loop | tbz | library/core/src/option.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 21 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 3 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <&curve25519_dalek::edwards::EdwardsPoint as core::ops::arith::Add<&curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::add
 3 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
 3 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | lxmf_vanity::startup_checks
 3 | call | sha2::sha256::compress256 | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
+3 | loop | b.ne | library/core/src/iter/adapters/zip.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 3 | loop | cbz | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::run::run
+4 | branch | b.ne | library/core/src/iter/adapters/zip.rs | <lxmf_vanity_core::identity::Identity>::ct_eq_all
+4 | branch | b.ne | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
 4 | call | <curve25519_dalek::backend::serial::curve_models::ProjectivePoint>::double | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 5 | branch | b.ne | library/core/src/iter/range.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
-6 | indexed | ldrb | cli/src/encode.rs | lxmf_vanity::sidecar::write_public_identity_info
 7 | branch | b.ls | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 7 | call | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow2k | - | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501
-7 | loop | b.ne | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
-8 | branch | b.eq | library/core/src/slice/iter/macros.rs | lxmf_vanity::sidecar::write_public_identity_info
-8 | branch | b.ne | library/alloc/src/vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 8 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | lxmf_vanity::sidecar::write_public_identity_info
+8 | call | lxmf_vanity::encode::hex_into | - | lxmf_vanity::sidecar::write_public_identity_info
+8 | indexed | ldrb | subtle-2.6.1/src/lib.rs | <lxmf_vanity_core::identity::Identity>::ct_eq_all
 ```
 
 ### x86_64-unknown-linux-musl
 
 ```ct-baseline x86_64-unknown-linux-musl
+1 | branch | ja | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::encode::hex_into
 1 | branch | ja | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 1 | branch | ja | library/core/src/slice/index.rs | sha2::sha512::x86_avx2::compress
 1 | branch | jae | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | branch | jae | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
+1 | branch | jb | cli/src/encode.rs | lxmf_vanity::encode::hex_into
 1 | branch | jb | library/core/src/iter/range.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | branch | jb | library/core/src/slice/index.rs | lxmf_vanity::encode::hex_into
 1 | branch | jb | library/core/src/slice/index.rs | sha2::sha512::x86_avx2::compress
 1 | branch | jbe | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | branch | jbe | library/alloc/src/vec/mod.rs | lxmf_vanity::encode::hex_into
 1 | branch | je | cli/src/sidecar.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | branch | je | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | branch | je | library/core/src/iter/range.rs | lxmf_vanity::encode::hex_into
 1 | branch | je | library/core/src/iter/traits/iterator.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 1 | branch | je | library/core/src/num/uint_macros.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
-1 | branch | je | library/core/src/slice/iter/macros.rs | lxmf_vanity::run::run
 1 | branch | jne | curve25519-dalek-5.1.0/src/backend/serial/u64/field.rs | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow2k
 1 | branch | jne | library/core/src/iter/range.rs | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
+1 | branch | jne | library/core/src/iter/range.rs | lxmf_vanity::encode::hex_into
 1 | branch | jne | library/core/src/iter/range.rs | sha2::sha512::x86_avx2::compress
 1 | branch | jne | library/core/src/iter/traits/iterator.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 1 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | <lxmf_vanity::search::SearchError as alloc::string::SpecToString>::spec_to_string
+1 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | lxmf_vanity::encode::hex_into
 1 | call | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501 | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
 1 | call | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501 | - | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from
 1 | call | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow2k | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
@@ -749,18 +836,20 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | call | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
 1 | call | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base | - | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from
 1 | call | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
+1 | call | <lxmf_vanity_core::generator::CandidateGenerator>::blank | - | <lxmf_vanity_core::generator::CandidateGenerator>::fail
+1 | call | <lxmf_vanity_core::generator::CandidateGenerator>::fail | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | call | <lxmf_vanity_core::identity::Identity>::ct_eq_all | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | <lxmf_vanity_core::generator::CandidateGenerator>::blank
-1 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | <lxmf_vanity_core::generator::CandidateGenerator>::wipe
 1 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | <lxmf_vanity_core::identity::Identity>::from_file_bytes
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | <lxmf_vanity_core::generator::CandidateGenerator>::blank
-1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | <lxmf_vanity_core::generator::CandidateGenerator>::wipe
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | <lxmf_vanity_core::identity::Identity>::from_file_bytes
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | call | core::panicking::panic_bounds_check | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 1 | call | core::panicking::panic_bounds_check | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | call | core::panicking::panic_const::panic_const_add_overflow | - | lxmf_vanity::encode::hex_into
+1 | call | core::slice::index::slice_index_fail | - | lxmf_vanity::encode::hex_into
 1 | call | core::slice::index::slice_index_fail | - | sha2::sha512::x86_avx2::compress
 1 | call | lxmf_vanity::goquote::quote_into | - | lxmf_vanity::sidecar::write_public_identity_info
 1 | call | lxmf_vanity::sidecar::write_public_identity_info | - | <lxmf_vanity::output::OutputTarget>::save_identity
@@ -768,136 +857,145 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | call | sha2::sha256::x86_sha::compress | - | sha2::sha256::compress256
 1 | call | sha2::sha512::avx2_cpuid::init_get::init_inner | - | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
 1 | call | sha2::sha512::x86_avx2::compress | - | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
-1 | call | subtle::black_box::<u8> | - | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
-1 | call | subtle::black_box::<u8> | - | <lxmf_vanity::output::OutputTarget>::verify_owned
-1 | call | subtle::black_box::<u8> | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
 1 | indexed | cmpb | subtle-2.6.1/src/lib.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
+1 | indexed | movd | cli/src/encode.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | indexed | movdqu | cli/src/encode.rs | lxmf_vanity::encode::hex_into
+1 | indexed | movq | cli/src/encode.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | indexed | movq | cli/src/encode.rs | lxmf_vanity::encode::hex_into
 1 | indexed | movq | subtle-2.6.1/src/lib.rs | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
-1 | indexed | movzbl | cli/src/encode.rs | lxmf_vanity::public_result::push_hex_field
-1 | indexed | movzbl | cli/src/encode.rs | lxmf_vanity::run::run
+1 | indexed | movzbl | cli/src/encode.rs | lxmf_vanity::encode::hex_into
 1 | indexed | movzbl | subtle-2.6.1/src/lib.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 1 | indexed | vmovdqa | sha2-0.11.1/src/sha512/x86_avx2.rs | sha2::sha512::x86_avx2::compress
 1 | indexed | vpaddq | library/core/src/../../stdarch/crates/core_arch/src/x86/sse2.rs | sha2::sha512::x86_avx2::compress
+1 | indirect | callq | core/src/generator.rs | <lxmf_vanity_core::generator::CandidateGenerator>::fail
 1 | indirect | callq | core/src/identity.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | indirect | callq | core/src/identity.rs | <lxmf_vanity_core::generator::CandidateGenerator>::blank
 1 | indirect | callq | library/core/src/ptr/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | indirect | callq | library/core/src/ptr/mod.rs | lxmf_vanity::encode::hex_into
 1 | indirect | callq | library/core/src/slice/specialize.rs | <lxmf_vanity::output::OutputTarget>::save_identity
-1 | indirect | callq | library/core/src/slice/specialize.rs | <lxmf_vanity_core::generator::CandidateGenerator>::wipe
-1 | indirect | callq | library/core/src/slice/specialize.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | indirect | callq | library/core/src/slice/specialize.rs | <lxmf_vanity_core::generator::CandidateGenerator>::fail
 1 | loop | ja | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | ja | library/core/src/intrinsics/mod.rs | lxmf_vanity::run::run
 1 | loop | ja | library/core/src/option.rs | lxmf_vanity::run::run
-1 | loop | jae | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | jb | cli/src/jsonw.rs | lxmf_vanity::jsonw::push_string
+1 | loop | jb | library/core/src/iter/adapters/zip.rs | lxmf_vanity::jsonw::push_string
+1 | loop | jbe | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | je | cli/src/output/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
+1 | loop | je | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | je | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | je | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 1 | loop | je | library/core/src/num/mod.rs | lxmf_vanity::run::run
-1 | loop | je | library/core/src/option.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
-1 | loop | je | library/core/src/slice/iter/macros.rs | lxmf_vanity::public_result::push_hex_field
 1 | loop | je | library/core/src/slice/iter/macros.rs | lxmf_vanity::run::run
 1 | loop | je | library/core/src/time.rs | lxmf_vanity::run::run
+1 | loop | je | library/std/src/panicking.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | jg | library/core/src/ptr/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | jge | cli/src/output/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 1 | loop | jne | cli/src/jsonw.rs | lxmf_vanity::jsonw::push_string
 1 | loop | jne | cli/src/run.rs | lxmf_vanity::run::run
-1 | loop | jne | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | jne | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | jne | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
-1 | loop | jne | library/alloc/src/vec/mod.rs | lxmf_vanity::public_result::push_hex_field
-1 | loop | jne | library/alloc/src/vec/mod.rs | lxmf_vanity::run::run
 1 | loop | jne | library/core/src/iter/adapters/zip.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
+1 | loop | jne | library/core/src/result.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 1 | loop | jo | library/core/src/intrinsics/mod.rs | lxmf_vanity::run::run
 1 | loop | js | library/core/src/intrinsics/mod.rs | lxmf_vanity::run::run
-10 | branch | je | library/alloc/src/vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 10 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501
-12 | branch | jne | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
-14 | call | <alloc::raw_vec::RawVec<u8>>::grow_one | - | <lxmf_vanity::output::OutputTarget>::save_identity
 15 | indexed | movups | library/core/src/ptr/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
-16 | branch | je | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
-171 | call | subtle::black_box::<u8> | - | <lxmf_vanity_core::identity::Identity>::ct_eq_all
-18 | call | <alloc::raw_vec::RawVec<u8>>::grow_one | - | lxmf_vanity::sidecar::write_public_identity_info
-18 | indexed | movb | library/core/src/ptr/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
-19 | indexed | movb | library/core/src/ptr/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
-2 | branch | ja | cli/src/encode.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 2 | branch | jae | curve25519-dalek-5.1.0/src/edwards.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 2 | branch | jb | library/core/src/slice/iter/macros.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
+2 | branch | je | library/alloc/src/vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
+2 | branch | je | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
 2 | branch | je | library/core/src/iter/range.rs | sha2::sha512::x86_avx2::compress
-2 | branch | je | library/core/src/slice/iter.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 2 | branch | je | library/core/src/slice/iter/macros.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 2 | branch | jne | core/src/generator.rs | lxmf_vanity::run::run
+2 | branch | jne | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+2 | branch | jne | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
 2 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from
 2 | call | <&curve25519_dalek::edwards::EdwardsPoint as core::ops::arith::Add<&curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::add | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
+2 | call | <alloc::raw_vec::RawVec<u8>>::grow_one | - | <lxmf_vanity::output::OutputTarget>::save_identity
+2 | call | <alloc::raw_vec::RawVec<u8>>::grow_one | - | lxmf_vanity::sidecar::write_public_identity_info
 2 | call | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 2 | call | <lxmf_vanity_core::generator::CandidateGenerator>::blank | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | lxmf_vanity::startup_checks
-2 | call | subtle::black_box::<u8> | - | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
 2 | indexed | addb | curve25519-dalek-5.1.0/src/scalar.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
+2 | indexed | movb | cli/src/encode.rs | lxmf_vanity::encode::hex_into
+2 | indexed | movb | cli/src/encode.rs | lxmf_vanity::jsonw::push_string
+2 | indexed | movb | library/core/src/ptr/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 2 | indexed | movups | core/src/identity.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | indexed | movups | library/core/src/ptr/mod.rs | <lxmf_vanity::search::SearchError as alloc::string::SpecToString>::spec_to_string
 2 | indexed | movzbl | curve25519-dalek-5.1.0/src/edwards.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 2 | indirect | callq | core/src/identity.rs | lxmf_vanity::startup_checks
 2 | indirect | callq | library/core/src/mem/mod.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+2 | indirect | callq | library/core/src/slice/specialize.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | loop | ja | library/core/src/num/mod.rs | lxmf_vanity::run::run
+2 | loop | je | library/core/src/option.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | loop | je | library/core/src/ptr/mod.rs | lxmf_vanity::run::run
+2 | loop | jne | library/std/src/sync/once_lock.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 21 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
-3 | branch | jbe | library/core/src/slice/index.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 3 | branch | je | library/core/src/iter/range.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
-3 | branch | je | library/core/src/slice/index.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 3 | branch | je | sha2-0.11.1/src/sha256.rs | sha2::sha256::compress256
 3 | branch | je | sha2-0.11.1/src/sha512.rs | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
 3 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <&curve25519_dalek::edwards::EdwardsPoint as core::ops::arith::Add<&curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::add
 3 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
-3 | call | <lxmf_vanity_core::generator::CandidateGenerator>::wipe | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 3 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | lxmf_vanity::startup_checks
 3 | call | sha2::sha256::compress256 | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
 3 | indexed | addq | library/core/src/num/uint_macros.rs | sha2::sha512::x86_avx2::compress
+3 | indexed | movb | library/core/src/ptr/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 3 | indexed | movl | library/core/src/ptr/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
-3 | loop | jne | library/std/src/sync/once_lock.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+3 | loop | jne | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 32 | indexed | movb | library/core/src/ptr/mod.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 4 | branch | jne | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+4 | branch | jne | library/core/src/iter/adapters/zip.rs | <lxmf_vanity_core::identity::Identity>::ct_eq_all
 4 | branch | jne | library/core/src/iter/range.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 4 | branch | jne | library/core/src/slice/iter/macros.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 4 | call | <curve25519_dalek::backend::serial::curve_models::ProjectivePoint>::double | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
+4 | indexed | cmpb | subtle-2.6.1/src/lib.rs | <lxmf_vanity_core::identity::Identity>::ct_eq_all
 4 | indexed | movb | curve25519-dalek-5.1.0/src/scalar.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
+4 | indexed | movzbl | subtle-2.6.1/src/lib.rs | <lxmf_vanity_core::identity::Identity>::ct_eq_all
 4 | indirect | callq | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 4 | indirect | callq | curve25519-dalek-5.1.0/src/edwards.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 5 | indexed | movups | library/core/src/ptr/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+5 | loop | jne | library/core/src/iter/adapters/zip.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 7 | branch | jbe | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 7 | call | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow2k | - | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501
 7 | indexed | movdqu | subtle-2.6.1/src/lib.rs | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
-7 | indexed | movzbl | cli/src/encode.rs | lxmf_vanity::sidecar::write_public_identity_info
-8 | branch | jbe | cli/src/encode.rs | <lxmf_vanity::output::OutputTarget>::save_identity
-8 | branch | je | library/core/src/slice/iter/macros.rs | lxmf_vanity::sidecar::write_public_identity_info
-8 | branch | jne | library/alloc/src/vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 8 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | lxmf_vanity::sidecar::write_public_identity_info
-9 | loop | jne | library/core/src/slice/iter/macros.rs | lxmf_vanity::jsonw::push_string
+8 | call | lxmf_vanity::encode::hex_into | - | lxmf_vanity::sidecar::write_public_identity_info
+9 | indexed | movdqu | cli/src/encode.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 ```
 
 ### aarch64-unknown-linux-musl
 
 ```ct-baseline aarch64-unknown-linux-musl
-1 | branch | b.hi | cli/src/encode.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | branch | b.eq | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
+1 | branch | b.hi | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::encode::hex_into
 1 | branch | b.hi | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
+1 | branch | b.hs | cli/src/encode.rs | lxmf_vanity::encode::hex_into
 1 | branch | b.hs | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | branch | b.lo | library/core/src/iter/range.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | branch | b.lo | library/core/src/slice/index.rs | lxmf_vanity::encode::hex_into
 1 | branch | b.ls | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | branch | b.ls | library/alloc/src/vec/mod.rs | lxmf_vanity::encode::hex_into
 1 | branch | b.ne | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | branch | b.ne | curve25519-dalek-5.1.0/src/backend/serial/u64/field.rs | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow2k
 1 | branch | b.ne | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | branch | b.ne | library/core/src/iter/range.rs | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
 1 | branch | cbnz | core/src/generator.rs | lxmf_vanity::run::run
 1 | branch | cbnz | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | branch | cbnz | library/core/src/iter/range.rs | lxmf_vanity::encode::hex_into
 1 | branch | cbz | cli/src/sidecar.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | branch | cbz | core/src/generator.rs | lxmf_vanity::run::run
 1 | branch | cbz | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | branch | cbz | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
+1 | branch | cbz | library/core/src/iter/range.rs | lxmf_vanity::encode::hex_into
 1 | branch | cbz | sha2-0.11.1/src/sha512.rs | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
+1 | branch | tbnz | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
 1 | branch | tbnz | library/core/src/iter/traits/iterator.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 1 | branch | tbz | library/core/src/iter/traits/iterator.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 1 | branch | tbz | sha2-0.11.1/src/sha256.rs | sha2::sha256::compress256
 1 | call | <alloc::raw_vec::RawVec<u8>>::grow_one | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | <lxmf_vanity::search::SearchError as alloc::string::SpecToString>::spec_to_string
+1 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | lxmf_vanity::encode::hex_into
 1 | call | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501 | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
 1 | call | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501 | - | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from
 1 | call | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow2k | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
@@ -905,103 +1003,101 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | call | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
 1 | call | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base | - | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from
 1 | call | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
+1 | call | <lxmf_vanity_core::generator::CandidateGenerator>::blank | - | <lxmf_vanity_core::generator::CandidateGenerator>::fail
+1 | call | <lxmf_vanity_core::generator::CandidateGenerator>::fail | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | call | <lxmf_vanity_core::identity::Identity>::ct_eq_all | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | <lxmf_vanity_core::generator::CandidateGenerator>::blank
-1 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | <lxmf_vanity_core::generator::CandidateGenerator>::wipe
 1 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | <lxmf_vanity_core::identity::Identity>::from_file_bytes
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | <lxmf_vanity_core::generator::CandidateGenerator>::blank
-1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | <lxmf_vanity_core::generator::CandidateGenerator>::wipe
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | <lxmf_vanity_core::identity::Identity>::from_file_bytes
 1 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | call | core::fmt::write | - | <lxmf_vanity::search::SearchError as alloc::string::SpecToString>::spec_to_string
 1 | call | core::panicking::panic_bounds_check | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 1 | call | core::panicking::panic_bounds_check | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | call | core::panicking::panic_const::panic_const_add_overflow | - | lxmf_vanity::encode::hex_into
+1 | call | core::slice::index::slice_index_fail | - | lxmf_vanity::encode::hex_into
 1 | call | getauxval | - | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
 1 | call | getauxval | - | sha2::sha256::compress256
 1 | call | lxmf_vanity::goquote::quote_into | - | lxmf_vanity::sidecar::write_public_identity_info
 1 | call | lxmf_vanity::sidecar::write_public_identity_info | - | <lxmf_vanity::output::OutputTarget>::save_identity
-1 | call | memset | - | <lxmf_vanity_core::generator::CandidateGenerator>::wipe
+1 | call | memset | - | <lxmf_vanity_core::generator::CandidateGenerator>::fail
+1 | call | memset | - | lxmf_vanity::encode::hex_into
+1 | call | memset | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | call | sha2::sha256::aarch64_sha2::compress | - | sha2::sha256::compress256
 1 | call | sha2::sha512::aarch64_sha3::compress | - | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
-1 | call | subtle::black_box::<u8> | - | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
-1 | call | subtle::black_box::<u8> | - | <lxmf_vanity::output::OutputTarget>::verify_owned
-1 | call | subtle::black_box::<u8> | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
-1 | indexed | ldrb | cli/src/encode.rs | lxmf_vanity::run::run
 1 | indexed | strb | library/core/src/ptr/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
-1 | loop | b.eq | library/core/src/slice/index.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | loop | b.eq | cli/src/output/persist.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | b.ge | cli/src/output/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 1 | loop | b.ge | library/core/src/ptr/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
-1 | loop | b.hi | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | b.hi | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::run::run
 1 | loop | b.hi | library/core/src/intrinsics/mod.rs | lxmf_vanity::run::run
-1 | loop | b.hs | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | loop | b.hs | library/core/src/slice/index.rs | lxmf_vanity::jsonw::push_string
 1 | loop | b.lo | cli/src/jsonw.rs | lxmf_vanity::jsonw::push_string
-1 | loop | b.ls | library/core/src/ops/range.rs | lxmf_vanity::run::run
-1 | loop | b.ls | library/core/src/slice/index.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | loop | b.lo | library/core/src/iter/adapters/zip.rs | lxmf_vanity::jsonw::push_string
+1 | loop | b.ls | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | b.ne | cli/src/jsonw.rs | lxmf_vanity::jsonw::push_string
 1 | loop | b.ne | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
-1 | loop | b.ne | library/alloc/src/vec/mod.rs | lxmf_vanity::jsonw::push_string
 1 | loop | b.ne | library/core/src/iter/adapters/zip.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
+1 | loop | b.ne | library/core/src/iter/adapters/zip.rs | lxmf_vanity::jsonw::push_string
+1 | loop | b.ne | library/std/src/sync/once_lock.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | cbnz | cli/src/jsonw.rs | lxmf_vanity::jsonw::push_string
+1 | loop | cbnz | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | cbnz | library/alloc/src/boxed.rs | lxmf_vanity::run::run
 1 | loop | cbnz | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | cbnz | library/core/src/num/uint_macros.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
-1 | loop | cbz | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
+1 | loop | cbnz | library/core/src/slice/iter/macros.rs | lxmf_vanity::jsonw::push_string
+1 | loop | cbz | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | cbz | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 1 | loop | cbz | library/core/src/time.rs | lxmf_vanity::run::run
+1 | loop | tbnz | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | loop | tbnz | library/core/src/iter/adapters/zip.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | tbnz | library/std/src/sync/once_lock.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | tbz | cli/src/output/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
-1 | loop | tbz | library/core/src/option.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
-10 | branch | b.eq | library/alloc/src/vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
-10 | branch | b.ls | cli/src/encode.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 10 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501
-11 | loop | b.ne | library/core/src/slice/iter/macros.rs | lxmf_vanity::jsonw::push_string
-171 | call | subtle::black_box::<u8> | - | <lxmf_vanity_core::identity::Identity>::ct_eq_all
-18 | call | <alloc::raw_vec::RawVec<u8>>::grow_one | - | lxmf_vanity::sidecar::write_public_identity_info
+2 | branch | b.eq | library/alloc/src/vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 2 | branch | b.eq | library/core/src/iter/range.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 2 | branch | b.eq | sha2-0.11.1/src/sha256.rs | sha2::sha256::compress256
 2 | branch | b.eq | sha2-0.11.1/src/sha512.rs | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
 2 | branch | b.hs | curve25519-dalek-5.1.0/src/edwards.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
+2 | branch | b.hs | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
 2 | branch | b.ne | library/core/src/slice/iter/macros.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 2 | branch | tbnz | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from
 2 | call | <&curve25519_dalek::edwards::EdwardsPoint as core::ops::arith::Add<&curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::add | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
+2 | call | <alloc::raw_vec::RawVec<u8>>::grow_one | - | lxmf_vanity::sidecar::write_public_identity_info
 2 | call | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 2 | call | <lxmf_vanity_core::generator::CandidateGenerator>::blank | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
-2 | call | <lxmf_vanity_core::generator::CandidateGenerator>::wipe | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | call | <x25519_dalek::x25519::PublicKey as core::convert::From<&x25519_dalek::x25519::StaticSecret>>::from | - | lxmf_vanity::startup_checks
 2 | call | memcpy | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | call | memset | - | <lxmf_vanity::output::OutputTarget>::save_identity
-2 | call | subtle::black_box::<u8> | - | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
 2 | indexed | ldrb | curve25519-dalek-5.1.0/src/edwards.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 2 | indexed | strb | library/core/src/ptr/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 2 | indexed | strb | library/core/src/ptr/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 2 | indirect | blr | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | loop | b.eq | library/core/src/slice/iter/macros.rs | lxmf_vanity::run::run
 2 | loop | b.hi | library/core/src/option.rs | lxmf_vanity::run::run
-2 | loop | b.ne | library/alloc/src/vec/mod.rs | lxmf_vanity::public_result::push_hex_field
-2 | loop | b.ne | library/alloc/src/vec/mod.rs | lxmf_vanity::run::run
-2 | loop | b.ne | library/std/src/sync/once_lock.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 2 | loop | cbnz | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 2 | loop | cbnz | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::run::run
+2 | loop | tbz | library/core/src/option.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 21 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 3 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <&curve25519_dalek::edwards::EdwardsPoint as core::ops::arith::Add<&curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::add
 3 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
 3 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | lxmf_vanity::startup_checks
 3 | call | sha2::sha256::compress256 | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
+3 | loop | b.ne | library/core/src/iter/adapters/zip.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 3 | loop | cbz | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::run::run
+4 | branch | b.ne | library/core/src/iter/adapters/zip.rs | <lxmf_vanity_core::identity::Identity>::ct_eq_all
+4 | branch | b.ne | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
 4 | call | <curve25519_dalek::backend::serial::curve_models::ProjectivePoint>::double | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 5 | branch | b.ne | library/core/src/iter/range.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
-6 | indexed | ldrb | cli/src/encode.rs | lxmf_vanity::sidecar::write_public_identity_info
 7 | branch | b.ls | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 7 | call | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow2k | - | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501
-7 | loop | b.ne | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
-8 | branch | b.eq | library/core/src/slice/iter/macros.rs | lxmf_vanity::sidecar::write_public_identity_info
-8 | branch | b.ne | library/alloc/src/vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 8 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | lxmf_vanity::sidecar::write_public_identity_info
+8 | call | lxmf_vanity::encode::hex_into | - | lxmf_vanity::sidecar::write_public_identity_info
+8 | indexed | ldrb | subtle-2.6.1/src/lib.rs | <lxmf_vanity_core::identity::Identity>::ct_eq_all
 ```
 
 ## Advisory scanner: cargo-deny

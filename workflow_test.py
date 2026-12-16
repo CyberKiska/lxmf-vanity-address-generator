@@ -772,6 +772,7 @@ class WorkflowPolicyTests(unittest.TestCase):
         on = workflow.get("on") or workflow["true"]
         self.assertEqual(set(on["workflow_call"]["inputs"]), {"use_release_binary"})
         self.assertNotIn("strategy", job)
+        self.assertEqual(job.get("env", {}).get("BINARY"), "lxmf-vanity-rust")
         text = (Path(__file__).parent / ".github/workflows/reference-compat.yml").read_text(encoding="utf-8")
         for forbidden in ("setup-go", "GOTOOLCHAIN", "make ", "matrix.", "candidate =="):
             self.assertNotIn(forbidden, text)
@@ -802,6 +803,7 @@ class WorkflowPolicyTests(unittest.TestCase):
 
     def test_rust_candidate_is_used_only_when_its_digest_matches(self):
         step = self.compat_step("Verify the Rust candidate's digest")
+        env = self.workflows["reference-compat"]["jobs"]["reference"]["env"]
         if subprocess.run([BASH, "-c", "command -v sha256sum"], capture_output=True).returncode:
             self.skipTest("requires sha256sum")
         name, data = "lxmf-vanity-linux-amd64", b"candidate bytes"
@@ -813,7 +815,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                 bundle.mkdir()
                 (bundle / name).write_bytes(data)
                 (bundle / f"{name}.sha256").write_bytes(record.encode())
-                result = self.run_script(step["run"], directory, BINARY="lxmf-vanity-rust")
+                result = self.run_script(step["run"], directory, **env)
                 self.assertEqual(result.returncode == 0, passes, result.stderr)
                 self.assertEqual(Path(directory, "lxmf-vanity-rust").is_file(), passes)
 

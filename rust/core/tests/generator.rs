@@ -213,8 +213,8 @@ fn segment_length_one_equals_independent_mode() {
 #[test]
 fn reading_ahead_gives_the_same_candidates_and_consumes_the_same_bytes() {
     let batch = SEED_BATCH as u64;
-    for segment in [1u32, 2, 3, 63, 64, 65, 66, 200] {
-        for total in [1u64, 2, 63, 64, 65, 66, 130, 401] {
+    for segment in [1u32, 2, 3, 8, 9, 10, 63, 64, 65, 66, 200] {
+        for total in [1u64, 2, 8, 9, 10, 63, 64, 65, 66, 130, 401] {
             let source = Stream::new();
             let mut generator = segmented(segment);
             let mut replay = Replay::new(u64::from(segment));
