@@ -268,7 +268,7 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertEqual(job["steps"][1]["with"], {"name": "release-notes", "path": "notes"})
         step = job["steps"][-1]
         self.assertEqual(step["working-directory"], "release")
-        if subprocess.run([BASH, "-c", "command -v sha256sum find"], capture_output=True).returncode:
+        if subprocess.run([BASH, "-c", "command -v sha256sum && command -v find"], capture_output=True).returncode:
             self.skipTest("requires sha256sum and find")
         archives = [f"lxmf-vanity-v9.9.9-{n}.zip" for n in BUNDLES]
         for broken, passes in ((None, True), ("digest", False), ("signature", False), ("extra", False),
@@ -620,7 +620,7 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertEqual([(s["with"]["pattern"], s["with"]["path"]) for s in job["steps"][:2]],
                          [("lxmf-vanity-*", "release"), ("rebuild-lxmf-vanity-*", "rebuild")])
         script = job["steps"][-1]["run"]
-        if subprocess.run([BASH, "-c", "command -v sha256sum cmp"], capture_output=True).returncode:
+        if subprocess.run([BASH, "-c", "command -v sha256sum && command -v cmp"], capture_output=True).returncode:
             self.skipTest("requires sha256sum and cmp")
         for changed, passes in ((None, True), ("linux-amd64", False), ("linux-arm64", True),
                                 ("windows-arm64.exe", True)):
@@ -684,7 +684,7 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertFalse(any(fnmatch.fnmatch(other, pattern) for other in [*others, "release-files"]))
 
         script = job["steps"][1]["run"]
-        if subprocess.run([BASH, "-c", "command -v sha256sum find unzip"], capture_output=True).returncode:
+        if subprocess.run([BASH, "-c", "command -v sha256sum && command -v find && command -v unzip"], capture_output=True).returncode:
             self.skipTest("requires sha256sum, find and unzip")
         for broken, passes in ((None, True), ("digest", False), ("missing", False), ("archive", False),
                                ("no archive", False)):
