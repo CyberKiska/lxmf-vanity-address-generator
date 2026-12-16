@@ -2,7 +2,7 @@
 
 All notable user-visible changes are recorded here.
 
-## Unreleased
+## v2.0.1
 
 ### Changed
 
