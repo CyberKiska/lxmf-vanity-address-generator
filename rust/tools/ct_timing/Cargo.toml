@@ -14,6 +14,8 @@ path = "src/main.rs"
 [dependencies]
 ed25519-dalek.workspace = true
 getrandom.workspace = true
+# Unused in code: gives this tool the CLI's subtle features (the shipped barrier) when built alone.
+subtle.workspace = true
 x25519-dalek.workspace = true
 zeroize.workspace = true
 

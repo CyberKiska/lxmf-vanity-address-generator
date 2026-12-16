@@ -183,6 +183,7 @@ version = "2.0.0"
 dependencies = [
  "ed25519-dalek",
  "getrandom",
+ "subtle",
  "x25519-dalek",
  "zeroize",
 ]

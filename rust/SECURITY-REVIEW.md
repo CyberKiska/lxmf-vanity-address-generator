@@ -110,14 +110,12 @@ governor and disable turbo if possible. Do not run it in a virtual machine, unde
 shared CI runner. From `rust/`:
 
 ```bash
-cargo tree --locked -p lxmf-vanity-cli -p lxmf-vanity-ct-timing -e features -i subtle
-cargo build --release --locked -p lxmf-vanity-cli -p lxmf-vanity-ct-timing
-./target/release/ct_timing
+cargo tree --locked -p lxmf-vanity-ct-timing -e features -i subtle
+cargo run --release --locked -p lxmf-vanity-ct-timing
 ```
 
-Check that the tree includes `core_hint_black_box`. Build both packages in one invocation so
-Cargo unifies their dependency features. Running the timing package alone with `cargo run -p`
-would select the default barrier through the transitive dependencies.
+Check that the tree includes `core_hint_black_box`. The timing package depends on `subtle`
+directly, so it gets the CLI's barrier whether it is built alone or with the CLI.
 
 The tool times X25519 base multiplication, Ed25519 key generation and the export
 encoders on a fixed input against random inputs (10^6 measurements each) and reports Welch's `|t|`.
