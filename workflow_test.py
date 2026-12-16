@@ -121,7 +121,11 @@ class WorkflowPolicyTests(unittest.TestCase):
         job = workflow["jobs"]["check"]
         self.assertEqual(workflow["permissions"], {"contents": "read"})
         # Ruby's YAML reads the key `on` as the boolean true.
-        self.assertEqual(set(workflow.get("on") or workflow["true"]), {"push", "pull_request"})
+        triggers = workflow.get("on") or workflow["true"]
+        self.assertEqual(set(triggers), {"push", "pull_request", "workflow_dispatch"})
+        # A branch push with an open pull request would otherwise run every job twice.
+        self.assertEqual(triggers["push"], {"branches": ["main"]})
+        self.assertEqual(set(workflow["jobs"]), {"check", "fallback-backends", "supply-chain"})
         native = {m["runner"] for m in self.workflows["build-binaries"]["jobs"]["smoke"]["strategy"]["matrix"]["include"]}
         self.assertEqual(set(job["strategy"]["matrix"]["runner"]), native)
         for step in job["steps"]:
@@ -304,74 +308,22 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertIn("python -m unittest discover -p '*_test.py'", step["run"])
         self.assertNotIn("continue-on-error", step)
 
-    def test_pinned_reference_job_is_read_only_secretless_and_skips_forks(self):
+    def test_smoke_compares_with_the_pinned_bytes_and_every_action_is_pinned(self):
         workflow = self.workflows["build-binaries"]
-        job = workflow["jobs"]["pinned-reference"]
         smoke = workflow["jobs"]["smoke"]
-        self.assertEqual(job["permissions"], {"contents": "read"})
-        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", job["if"])
-        self.assertNotIn("pinned-reference", workflow["jobs"]["attest"]["needs"])
-        self.assertEqual([(m["goos"], m["goarch"], m["runner"]) for m in job["strategy"]["matrix"]["include"]],
-                         [(m["goos"], m["goarch"], m["runner"]) for m in smoke["strategy"]["matrix"]["include"]])
-        text = json.dumps([job, smoke])
+        # Differential mode checks the reference against every case too, so no job runs it alone.
+        self.assertNotIn("pinned-reference", workflow["jobs"])
+        self.assertEqual(smoke["permissions"], {"contents": "read"})
         for forbidden in ("secrets.", "token", "actions/cache", "go run", "pull_request_target"):
-            self.assertNotIn(forbidden, text)
-        self.assertEqual(job["env"]["RELEASE_URL"], "https://github.com/${{ github.repository }}/releases/download")
+            self.assertNotIn(forbidden, json.dumps(smoke))
+        self.assertEqual(smoke["env"]["RELEASE_URL"], "https://github.com/${{ github.repository }}/releases/download")
         for name in workflow["jobs"].keys() - {"compatibility"}:
             for step in workflow["jobs"][name]["steps"]:
                 uses = step.get("uses", "./")
                 self.assertTrue(uses.startswith("./") or re.fullmatch(r"[\w./-]+@[0-9a-f]{40}", uses), uses)
-        steps = {s.get("id"): s for s in job["steps"] if "id" in s}
-        full, slow = (s for s in job["steps"] if "conformance/run.py" in s.get("run", ""))
-        for step in (full, slow):
-            self.assertIn('python -I conformance/run.py --binary "$binary"', step["run"])
-        self.assertEqual(full["if"], "steps.record.outputs.present == 'true'")
-        self.assertIn("steps.download.outcome == 'success'", slow["if"])
-        self.assertEqual(steps["download"]["if"], "steps.record.outputs.present == 'true'")
-
-    def test_rust_differential_job_is_read_only_secretless_and_compares_with_the_pinned_bytes(self):
-        workflow = self.workflows["rust"]
-        job = workflow["jobs"]["differential"]
-        pinned = self.workflows["build-binaries"]["jobs"]["pinned-reference"]
-        self.assertEqual(job["permissions"], {"contents": "read"})
-        self.assertEqual(job["if"], pinned["if"])
-        self.assertEqual(job["strategy"]["matrix"]["include"], pinned["strategy"]["matrix"]["include"])
-        self.assertEqual(job["env"], pinned["env"])
-        for forbidden in ("secrets.", "token", "actions/cache", "go run", "pull_request_target"):
-            self.assertNotIn(forbidden, json.dumps(job))
-        for step in job["steps"]:
-            self.assertRegex(step.get("uses", "x/y@" + "0" * 40), r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
-            self.assertNotIn("cache", step.get("uses", "") + str(step.get("with", {})))
-        steps = {s.get("name"): s for s in job["steps"]}
-        # Byte for byte the download that the pinned-reference tests below execute.
-        download = steps["Download the pinned release asset and verify its sha256"]
-        self.assertEqual(download["run"], self.pinned_step("Download the pinned")["run"])
+        download = self.pinned_step("Download the pinned")
         self.assertEqual(download["id"], "download")
-        self.assertNotIn("if", download)
-        build = steps["Build the Rust command-line tool (release)"]
-        self.assertIn("cargo build --release --locked", build["run"])
-        full, slow = (s for s in job["steps"] if "conformance/run.py" in s.get("run", ""))
-        order = [job["steps"].index(s) for s in (download, build, full, slow)]
-        self.assertEqual(order, sorted(order))
-        for step in (full, slow):
-            self.assertIn('python -I conformance/run.py --binary "rust/target/release/lxmf-vanity$suffix" '
-                          '--reference "pinned/lxmf-vanity-$TARGET_OS-$TARGET_ARCH$suffix"', step["run"])
-            self.assertNotIn("matrix", step.get("if", ""))
-        self.assertIn("--exclude-tag slow", full["run"])
-        self.assertNotIn("if", full)
-        self.assertIn("--tag slow", slow["run"])
-        self.assertEqual(slow["run"].count("for attempt in 1 2; do"), 1)
-        for outcome in ("steps.download.outcome == 'success'", "steps.build.outcome == 'success'"):
-            self.assertIn(outcome, slow["if"])
-        windows = steps["Windows save tests against the Go reference"]
-        self.assertIn("matrix.goos == 'windows'", windows["if"])
-        self.assertIn("steps.download.outcome == 'success'", windows["if"])
-        self.assertIn("--test windows_save", windows["run"])
-        self.assertTrue(windows["env"]["LXMF_GO_REFERENCE"].startswith("${{ github.workspace }}/pinned/"))
-        self.assertIn("python-path", windows["env"]["LXMF_PYTHON"])
-        upload = job["steps"][-1]
-        self.assertTrue(upload["uses"].startswith("actions/upload-artifact@"))
-        self.assertEqual(upload["with"]["path"], "conformance-differential-*.json")
+        self.assertEqual(download["if"], "${{ !cancelled() }}")
 
     def release_step(self, job, name):
         return next(s for s in self.workflows["build-binaries"]["jobs"][job]["steps"]
@@ -385,7 +337,8 @@ class WorkflowPolicyTests(unittest.TestCase):
             job = jobs[name]
             with self.subTest(job=name):
                 self.assertEqual(job["permissions"], {"contents": "read"})
-                self.assertNotIn("if", job)
+                # Every push, which is all that attestation runs on, executes each of these jobs.
+                self.assertIn(job.get("if", "github.event_name == 'push'"), ["github.event_name == 'push'"])
                 for forbidden in ("secrets.", "token", "actions/cache", "pull_request_target", "cargo install",
                                   "continue-on-error", "go run"):
                     self.assertNotIn(forbidden, json.dumps(job))
@@ -640,6 +593,8 @@ class WorkflowPolicyTests(unittest.TestCase):
         jobs = self.workflows["build-binaries"]["jobs"]
         supply = self.workflows["rust"]["jobs"]["supply-chain"]
         advisories = jobs["advisories"]
+        # Pull requests get the same scan from rust.yml's supply-chain job.
+        self.assertEqual(advisories["if"], "github.event_name == 'push'")
         for key in ("CARGO_DENY_VERSION", "CARGO_DENY_SHA256", "CARGO_DENY_URL"):
             self.assertEqual(advisories["env"][key], supply["env"][key])
         # Byte for byte the steps of the supply-chain job, which the tests above check.
@@ -691,7 +646,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
 
     def pinned_step(self, name):
-        return next(s for s in self.workflows["build-binaries"]["jobs"]["pinned-reference"]["steps"]
+        return next(s for s in self.workflows["build-binaries"]["jobs"]["smoke"]["steps"]
                     if s.get("name", "").startswith(name))
 
     def run_pinned(self, step, root, **env):
@@ -702,23 +657,6 @@ class WorkflowPolicyTests(unittest.TestCase):
         env = dict(os.environ, **env)
         return subprocess.run([BASH, "-c", 'export PATH="$PWD/bin:$PATH"\n' + step["run"]], cwd=root, env=env,
                               capture_output=True, text=True, timeout=60)
-
-    def test_pinned_reference_is_skipped_with_a_notice_until_the_record_exists(self):
-        step = self.pinned_step("Check for the pinned")
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            env = dict(GITHUB_OUTPUT=str(root / "out"), GITHUB_STEP_SUMMARY=str(root / "summary"))
-            (root / "conformance").mkdir()
-            result = self.run_pinned(step, root, **env)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("::notice title=Pinned v1 reference skipped::", result.stdout)
-            self.assertEqual((root / "out").read_text(), "present=false\n")
-            self.assertIn("skipped", (root / "summary").read_text())
-            (root / "conformance/reference.json").write_text("{}")
-            (root / "out").unlink()
-            result = self.run_pinned(step, root, **env)
-            self.assertEqual((root / "out").read_text(), "present=true\n")
-            self.assertNotIn("::notice", result.stdout)
 
     def test_pinned_download_accepts_only_the_recorded_bytes_and_names(self):
         step = self.pinned_step("Download the pinned")
