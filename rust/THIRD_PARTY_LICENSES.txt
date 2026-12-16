@@ -247,9 +247,9 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ================================================================================
-block-buffer 0.12.1
+block-buffer 0.12.2
 License: MIT OR Apache-2.0
-Source: https://crates.io/crates/block-buffer/0.12.1
+Source: https://crates.io/crates/block-buffer/0.12.2
 File: LICENSE-APACHE
 --------------------------------------------------------------------------------
 
@@ -456,9 +456,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ================================================================================
-block-buffer 0.12.1
+block-buffer 0.12.2
 License: MIT OR Apache-2.0
-Source: https://crates.io/crates/block-buffer/0.12.1
+Source: https://crates.io/crates/block-buffer/0.12.2
 File: LICENSE-MIT
 --------------------------------------------------------------------------------
 
@@ -973,9 +973,9 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ================================================================================
-cpufeatures 0.3.1
+cpufeatures 0.3.2
 License: MIT OR Apache-2.0
-Source: https://crates.io/crates/cpufeatures/0.3.1
+Source: https://crates.io/crates/cpufeatures/0.3.2
 File: LICENSE-APACHE
 --------------------------------------------------------------------------------
 
@@ -1182,9 +1182,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ================================================================================
-cpufeatures 0.3.1
+cpufeatures 0.3.2
 License: MIT OR Apache-2.0
-Source: https://crates.io/crates/cpufeatures/0.3.1
+Source: https://crates.io/crates/cpufeatures/0.3.2
 File: LICENSE-MIT
 --------------------------------------------------------------------------------
 
@@ -2258,9 +2258,9 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ================================================================================
-getrandom 0.4.3
+getrandom 0.4.4
 License: MIT OR Apache-2.0
-Source: https://crates.io/crates/getrandom/0.4.3
+Source: https://crates.io/crates/getrandom/0.4.4
 File: LICENSE-APACHE
 --------------------------------------------------------------------------------
 
@@ -2467,9 +2467,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ================================================================================
-getrandom 0.4.3
+getrandom 0.4.4
 License: MIT OR Apache-2.0
-Source: https://crates.io/crates/getrandom/0.4.3
+Source: https://crates.io/crates/getrandom/0.4.4
 File: LICENSE-MIT
 --------------------------------------------------------------------------------
 
@@ -2501,9 +2501,9 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ================================================================================
-hybrid-array 0.4.15
+hybrid-array 0.4.16
 License: MIT OR Apache-2.0
-Source: https://crates.io/crates/hybrid-array/0.4.15
+Source: https://crates.io/crates/hybrid-array/0.4.16
 File: LICENSE-APACHE
 --------------------------------------------------------------------------------
 
@@ -2710,9 +2710,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ================================================================================
-hybrid-array 0.4.15
+hybrid-array 0.4.16
 License: MIT OR Apache-2.0
-Source: https://crates.io/crates/hybrid-array/0.4.15
+Source: https://crates.io/crates/hybrid-array/0.4.16
 File: LICENSE-MIT
 --------------------------------------------------------------------------------
 
@@ -4120,9 +4120,9 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ================================================================================
-sha2 0.11.1
+sha2 0.11.3
 License: MIT OR Apache-2.0
-Source: https://crates.io/crates/sha2/0.11.1
+Source: https://crates.io/crates/sha2/0.11.3
 File: LICENSE-APACHE
 --------------------------------------------------------------------------------
 
@@ -4329,9 +4329,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ================================================================================
-sha2 0.11.1
+sha2 0.11.3
 License: MIT OR Apache-2.0
-Source: https://crates.io/crates/sha2/0.11.1
+Source: https://crates.io/crates/sha2/0.11.3
 File: LICENSE-MIT
 --------------------------------------------------------------------------------
 
@@ -4607,9 +4607,9 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ================================================================================
-signal-hook-registry 1.4.8
+signal-hook-registry 1.4.9
 License: MIT OR Apache-2.0
-Source: https://crates.io/crates/signal-hook-registry/1.4.8
+Source: https://crates.io/crates/signal-hook-registry/1.4.9
 File: LICENSE-APACHE
 --------------------------------------------------------------------------------
 
@@ -4816,9 +4816,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ================================================================================
-signal-hook-registry 1.4.8
+signal-hook-registry 1.4.9
 License: MIT OR Apache-2.0
-Source: https://crates.io/crates/signal-hook-registry/1.4.8
+Source: https://crates.io/crates/signal-hook-registry/1.4.9
 File: LICENSE-MIT
 --------------------------------------------------------------------------------
 
@@ -5375,9 +5375,9 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ================================================================================
-windows-link 0.2.1
+windows-link 0.101.0
 License: MIT OR Apache-2.0
-Source: https://crates.io/crates/windows-link/0.2.1
+Source: https://crates.io/crates/windows-link/0.101.0
 File: license-apache-2.0
 --------------------------------------------------------------------------------
 
@@ -5584,9 +5584,9 @@ File: license-apache-2.0
    limitations under the License.
 
 ================================================================================
-windows-link 0.2.1
+windows-link 0.101.0
 License: MIT OR Apache-2.0
-Source: https://crates.io/crates/windows-link/0.2.1
+Source: https://crates.io/crates/windows-link/0.101.0
 File: license-mit
 --------------------------------------------------------------------------------
 
@@ -5613,9 +5613,9 @@ File: license-mit
     SOFTWARE
 
 ================================================================================
-windows-sys 0.61.2
+windows-sys 0.101.0
 License: MIT OR Apache-2.0
-Source: https://crates.io/crates/windows-sys/0.61.2
+Source: https://crates.io/crates/windows-sys/0.101.0
 File: license-apache-2.0
 --------------------------------------------------------------------------------
 
@@ -5822,9 +5822,9 @@ File: license-apache-2.0
    limitations under the License.
 
 ================================================================================
-windows-sys 0.61.2
+windows-sys 0.101.0
 License: MIT OR Apache-2.0
-Source: https://crates.io/crates/windows-sys/0.61.2
+Source: https://crates.io/crates/windows-sys/0.101.0
 File: license-mit
 --------------------------------------------------------------------------------
 
