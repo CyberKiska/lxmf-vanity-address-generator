@@ -46,7 +46,7 @@ The Rust build uses this reviewed set of direct dependencies, and no others:
 other direct dependency. [rust/THIRD_PARTY.md](rust/THIRD_PARTY.md) is the
 inventory of every package in the build, with its license, source checksum and
 the packages that run code at build time; `rust/deny.toml` checks RustSec
-advisories and yanked versions, with no exceptions. Each release bundle carries
+advisories and yanked versions, with no exceptions. Each release zip carries
 the license notices. Python reference packages are test-time dependencies
 executed in disposable, read-only CI jobs. Go v1 uses only the Go standard library.
 

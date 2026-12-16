@@ -110,14 +110,12 @@ governor and disable turbo if possible. Do not run it in a virtual machine, unde
 shared CI runner. From `rust/`:
 
 ```bash
-cargo tree --locked -p lxmf-vanity-cli -p lxmf-vanity-ct-timing -e features -i subtle
-cargo build --release --locked -p lxmf-vanity-cli -p lxmf-vanity-ct-timing
-./target/release/ct_timing
+cargo tree --locked -p lxmf-vanity-ct-timing -e features -i subtle
+cargo run --release --locked -p lxmf-vanity-ct-timing
 ```
 
-Check that the tree includes `core_hint_black_box`. Build both packages in one invocation so
-Cargo unifies their dependency features. Running the timing package alone with `cargo run -p`
-would select the default barrier through the transitive dependencies.
+Check that the tree includes `core_hint_black_box`. The timing package depends on `subtle`
+directly, so it gets the CLI's barrier whether it is built alone or with the CLI.
 
 The tool times X25519 base multiplication, Ed25519 key generation and the export
 encoders on a fixed input against random inputs (10^6 measurements each) and reports Welch's `|t|`.
@@ -379,6 +377,51 @@ crops follows. The control must exceed 10. No Linux or Windows timing was run.
 | Ed25519 | 1.97 | 1.49 | 2.04 |
 | Export encoders, 16 repetitions | 2.32 | 0.74 | 1.36 |
 
+### Dependency update, 2026-12-16
+
+- **Source:** the dependency update on `9adf579`; our secret-handling code is unchanged. rustc
+  1.100.1. sha2 0.11.1 to 0.11.3 (0.11.2 is yanked), cpufeatures 0.3.1 to 0.3.2, block-buffer
+  0.12.1 to 0.12.2, hybrid-array 0.4.15 to 0.4.16, getrandom 0.4.3 to 0.4.4, signal-hook-registry
+  1.4.8 to 1.4.9, and on Windows windows-sys 0.61.2 to 0.101.0 and windows-link 0.2.1 to 0.101.0.
+  The dalek crates, `subtle` and `zeroize` are unchanged.
+- **Run by:** the implementer of the update (AI-assisted). **Reviewed by:** not independently
+  reviewed. Maintainer sign-off is pending.
+- **Generated code:** all five Linux and macOS records, with the musl images cross-built on macOS
+  with the release link options, as in the 2026-12-02 musl entry. aarch64-apple-darwin matches its
+  record. The four Linux records changed only in `sha2` code:
+  - `ExpandedSecretKey::from` and `compress256` now inline the `cpufeatures` cache check: one
+    comparison with "detected", one with "not initialized", then the first-use call to CPUID
+    (x86-64) or `getauxval` (AArch64). The backend depends on the CPU, not on data.
+  - `sha2::sha512::x86_avx2::compress` lost its slice bounds checks (two branches and the call to
+    `slice_index_fail`). Its indexed schedule accesses use `(round & 7) << 4` for rounds 8 to 40,
+    and an offset that steps by 16 up to 128; both loops end on these counters.
+  - `Scalar52::sub` and all other lines are unchanged. Windows COFF objects were not checked; the
+    changed code is the same source there.
+
+| Profiling target | Branch | Loop | Indexed | Indirect | Call |
+|---|---:|---:|---:|---:|---:|
+| aarch64-apple-darwin | 57 | 35 | 16 | 2 | 112 |
+| x86_64-unknown-linux-gnu | 68 | 40 | 113 | 6 | 131 |
+| aarch64-unknown-linux-gnu | 62 | 43 | 15 | 2 | 122 |
+| x86_64-unknown-linux-musl | 68 | 40 | 113 | 21 | 116 |
+| aarch64-unknown-linux-musl | 62 | 43 | 15 | 2 | 122 |
+
+- **Entropy:** on macOS getrandom 0.4.4 calls `CCRandomGenerateBytes` instead of `getentropy` and
+  fails unless it returns `kCCSuccess`. The Linux and Windows backends are unchanged.
+- **Windows:** windows-sys 0.101 declares `FILE_DISPOSITION_INFORMATION.DeleteFile` as an NT
+  `BOOLEAN` (`u8`); `platform/src/windows/dir.rs` sets it to 1. The other symbols we use keep their
+  values and signatures.
+- **Timing:** Apple M1, macOS 27.2.1, mains power, **not idle** (load average 3.6 to 6.8), the
+  timing package built alone. Three runs of 10^6 measurements, all PASS, maximum `|t|` over all
+  crops:
+
+| Operation | Mean time | Run 1 | Run 2 | Run 3 |
+|---|---|---:|---:|---:|
+| Control (must exceed 10) | 354 / 23 ns | 10250.65 | 10259.75 | 10236.43 |
+| X25519 base multiplication | 10.7 µs | 1.35 | 1.59 | 1.22 |
+| Ed25519 key generation | 10.8 µs | 2.26 | 2.94 | 1.20 |
+| Export encoders, 16 repetitions | 1.25 µs | 1.38 | 0.70 | 0.35 |
+
 ## Reviewed generated code
 
 Read by `scripts/check_asm_patterns.py`. Each line is `count | kind | instruction or callee |
@@ -510,13 +553,11 @@ source file | function`. Change a block only after reviewing the difference (see
 ```ct-baseline x86_64-unknown-linux-gnu
 1 | branch | ja | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::encode::hex_into
 1 | branch | ja | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
-1 | branch | ja | library/core/src/slice/index.rs | sha2::sha512::x86_avx2::compress
 1 | branch | jae | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | branch | jae | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
 1 | branch | jb | cli/src/encode.rs | lxmf_vanity::encode::hex_into
 1 | branch | jb | library/core/src/iter/range.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | branch | jb | library/core/src/slice/index.rs | lxmf_vanity::encode::hex_into
-1 | branch | jb | library/core/src/slice/index.rs | sha2::sha512::x86_avx2::compress
 1 | branch | jbe | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | branch | jbe | library/alloc/src/vec/mod.rs | lxmf_vanity::encode::hex_into
 1 | branch | je | cli/src/sidecar.rs | <lxmf_vanity::output::OutputTarget>::save_identity
@@ -524,11 +565,14 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | branch | je | library/core/src/iter/range.rs | lxmf_vanity::encode::hex_into
 1 | branch | je | library/core/src/iter/traits/iterator.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 1 | branch | je | library/core/src/num/uint_macros.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | branch | je | sha2-0.11.3/src/sha256.rs | sha2::sha256::compress256
+1 | branch | je | sha2-0.11.3/src/sha512.rs | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
 1 | branch | jne | curve25519-dalek-5.1.0/src/backend/serial/u64/field.rs | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow2k
+1 | branch | jne | library/core/src/iter/adapters/step_by.rs | sha2::sha512::x86_avx2::compress
 1 | branch | jne | library/core/src/iter/range.rs | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
 1 | branch | jne | library/core/src/iter/range.rs | lxmf_vanity::encode::hex_into
-1 | branch | jne | library/core/src/iter/range.rs | sha2::sha512::x86_avx2::compress
 1 | branch | jne | library/core/src/iter/traits/iterator.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
+1 | branch | jne | library/core/src/slice/iter/macros.rs | sha2::sha512::x86_avx2::compress
 1 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | <lxmf_vanity::search::SearchError as alloc::string::SpecToString>::spec_to_string
 1 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | lxmf_vanity::encode::hex_into
@@ -553,7 +597,6 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | call | core::panicking::panic_bounds_check | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | call | core::panicking::panic_const::panic_const_add_overflow | - | lxmf_vanity::encode::hex_into
 1 | call | core::slice::index::slice_index_fail | - | lxmf_vanity::encode::hex_into
-1 | call | core::slice::index::slice_index_fail | - | sha2::sha512::x86_avx2::compress
 1 | call | lxmf_vanity::goquote::quote_into | - | lxmf_vanity::sidecar::write_public_identity_info
 1 | call | lxmf_vanity::sidecar::write_public_identity_info | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | memcpy | - | <lxmf_vanity::output::OutputTarget>::save_identity
@@ -573,8 +616,7 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | indexed | movq | subtle-2.6.1/src/lib.rs | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
 1 | indexed | movzbl | cli/src/encode.rs | lxmf_vanity::encode::hex_into
 1 | indexed | movzbl | subtle-2.6.1/src/lib.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
-1 | indexed | vmovdqa | sha2-0.11.1/src/sha512/x86_avx2.rs | sha2::sha512::x86_avx2::compress
-1 | indexed | vpaddq | library/core/src/../../stdarch/crates/core_arch/src/x86/sse2.rs | sha2::sha512::x86_avx2::compress
+1 | indexed | vmovdqa | sha2-0.11.3/src/sha512/x86_avx2.rs | sha2::sha512::x86_avx2::compress
 1 | loop | ja | library/alloc/src/raw_vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | loop | ja | library/core/src/intrinsics/mod.rs | lxmf_vanity::run::run
 1 | loop | ja | library/core/src/option.rs | lxmf_vanity::run::run
@@ -603,9 +645,10 @@ source file | function`. Change a block only after reviewing the difference (see
 15 | indexed | movups | library/core/src/ptr/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 2 | branch | jae | curve25519-dalek-5.1.0/src/edwards.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 2 | branch | jb | library/core/src/slice/iter/macros.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
+2 | branch | je | cpufeatures-0.3.2/src/lib.rs | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
+2 | branch | je | cpufeatures-0.3.2/src/lib.rs | sha2::sha256::compress256
 2 | branch | je | library/alloc/src/vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 2 | branch | je | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
-2 | branch | je | library/core/src/iter/range.rs | sha2::sha512::x86_avx2::compress
 2 | branch | je | library/core/src/slice/iter/macros.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 2 | branch | jne | core/src/generator.rs | lxmf_vanity::run::run
 2 | branch | jne | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
@@ -635,13 +678,10 @@ source file | function`. Change a block only after reviewing the difference (see
 2 | loop | jne | library/std/src/sync/once_lock.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 21 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 3 | branch | je | library/core/src/iter/range.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
-3 | branch | je | sha2-0.11.1/src/sha256.rs | sha2::sha256::compress256
-3 | branch | je | sha2-0.11.1/src/sha512.rs | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
 3 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <&curve25519_dalek::edwards::EdwardsPoint as core::ops::arith::Add<&curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::add
 3 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
 3 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | lxmf_vanity::startup_checks
 3 | call | sha2::sha256::compress256 | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
-3 | indexed | addq | library/core/src/num/uint_macros.rs | sha2::sha512::x86_avx2::compress
 3 | indexed | movb | library/core/src/ptr/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 3 | indexed | movl | library/core/src/ptr/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 3 | loop | jne | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
@@ -652,6 +692,7 @@ source file | function`. Change a block only after reviewing the difference (see
 4 | branch | jne | library/core/src/slice/iter/macros.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 4 | call | <curve25519_dalek::backend::serial::curve_models::ProjectivePoint>::double | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 4 | call | memcpy | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
+4 | indexed | addq | library/core/src/num/uint_macros.rs | sha2::sha512::x86_avx2::compress
 4 | indexed | cmpb | subtle-2.6.1/src/lib.rs | <lxmf_vanity_core::identity::Identity>::ct_eq_all
 4 | indexed | movb | curve25519-dalek-5.1.0/src/scalar.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 4 | indexed | movzbl | subtle-2.6.1/src/lib.rs | <lxmf_vanity_core::identity::Identity>::ct_eq_all
@@ -670,6 +711,8 @@ source file | function`. Change a block only after reviewing the difference (see
 
 ```ct-baseline aarch64-unknown-linux-gnu
 1 | branch | b.eq | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
+1 | branch | b.eq | sha2-0.11.3/src/sha256.rs | sha2::sha256::compress256
+1 | branch | b.eq | sha2-0.11.3/src/sha512.rs | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
 1 | branch | b.hi | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::encode::hex_into
 1 | branch | b.hi | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 1 | branch | b.hs | cli/src/encode.rs | lxmf_vanity::encode::hex_into
@@ -690,11 +733,9 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | branch | cbz | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | branch | cbz | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
 1 | branch | cbz | library/core/src/iter/range.rs | lxmf_vanity::encode::hex_into
-1 | branch | cbz | sha2-0.11.1/src/sha512.rs | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
 1 | branch | tbnz | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
 1 | branch | tbnz | library/core/src/iter/traits/iterator.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 1 | branch | tbz | library/core/src/iter/traits/iterator.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
-1 | branch | tbz | sha2-0.11.1/src/sha256.rs | sha2::sha256::compress256
 1 | call | <alloc::raw_vec::RawVec<u8>>::grow_one | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | <lxmf_vanity::search::SearchError as alloc::string::SpecToString>::spec_to_string
 1 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | lxmf_vanity::encode::hex_into
@@ -758,10 +799,10 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | loop | tbnz | library/std/src/sync/once_lock.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | tbz | cli/src/output/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 10 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501
+2 | branch | b.eq | cpufeatures-0.3.2/src/lib.rs | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
+2 | branch | b.eq | cpufeatures-0.3.2/src/lib.rs | sha2::sha256::compress256
 2 | branch | b.eq | library/alloc/src/vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 2 | branch | b.eq | library/core/src/iter/range.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
-2 | branch | b.eq | sha2-0.11.1/src/sha256.rs | sha2::sha256::compress256
-2 | branch | b.eq | sha2-0.11.1/src/sha512.rs | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
 2 | branch | b.hs | curve25519-dalek-5.1.0/src/edwards.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 2 | branch | b.hs | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
 2 | branch | b.ne | library/core/src/slice/iter/macros.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
@@ -807,13 +848,11 @@ source file | function`. Change a block only after reviewing the difference (see
 ```ct-baseline x86_64-unknown-linux-musl
 1 | branch | ja | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::encode::hex_into
 1 | branch | ja | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
-1 | branch | ja | library/core/src/slice/index.rs | sha2::sha512::x86_avx2::compress
 1 | branch | jae | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | branch | jae | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
 1 | branch | jb | cli/src/encode.rs | lxmf_vanity::encode::hex_into
 1 | branch | jb | library/core/src/iter/range.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | branch | jb | library/core/src/slice/index.rs | lxmf_vanity::encode::hex_into
-1 | branch | jb | library/core/src/slice/index.rs | sha2::sha512::x86_avx2::compress
 1 | branch | jbe | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | branch | jbe | library/alloc/src/vec/mod.rs | lxmf_vanity::encode::hex_into
 1 | branch | je | cli/src/sidecar.rs | <lxmf_vanity::output::OutputTarget>::save_identity
@@ -821,11 +860,14 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | branch | je | library/core/src/iter/range.rs | lxmf_vanity::encode::hex_into
 1 | branch | je | library/core/src/iter/traits/iterator.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 1 | branch | je | library/core/src/num/uint_macros.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
+1 | branch | je | sha2-0.11.3/src/sha256.rs | sha2::sha256::compress256
+1 | branch | je | sha2-0.11.3/src/sha512.rs | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
 1 | branch | jne | curve25519-dalek-5.1.0/src/backend/serial/u64/field.rs | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow2k
+1 | branch | jne | library/core/src/iter/adapters/step_by.rs | sha2::sha512::x86_avx2::compress
 1 | branch | jne | library/core/src/iter/range.rs | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
 1 | branch | jne | library/core/src/iter/range.rs | lxmf_vanity::encode::hex_into
-1 | branch | jne | library/core/src/iter/range.rs | sha2::sha512::x86_avx2::compress
 1 | branch | jne | library/core/src/iter/traits/iterator.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
+1 | branch | jne | library/core/src/slice/iter/macros.rs | sha2::sha512::x86_avx2::compress
 1 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | <lxmf_vanity::search::SearchError as alloc::string::SpecToString>::spec_to_string
 1 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | lxmf_vanity::encode::hex_into
@@ -850,7 +892,6 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | call | core::panicking::panic_bounds_check | - | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | call | core::panicking::panic_const::panic_const_add_overflow | - | lxmf_vanity::encode::hex_into
 1 | call | core::slice::index::slice_index_fail | - | lxmf_vanity::encode::hex_into
-1 | call | core::slice::index::slice_index_fail | - | sha2::sha512::x86_avx2::compress
 1 | call | lxmf_vanity::goquote::quote_into | - | lxmf_vanity::sidecar::write_public_identity_info
 1 | call | lxmf_vanity::sidecar::write_public_identity_info | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | sha2::sha256::shani_cpuid::init_get::init_inner | - | sha2::sha256::compress256
@@ -865,8 +906,7 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | indexed | movq | subtle-2.6.1/src/lib.rs | <curve25519_dalek::window::LookupTable<curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::select
 1 | indexed | movzbl | cli/src/encode.rs | lxmf_vanity::encode::hex_into
 1 | indexed | movzbl | subtle-2.6.1/src/lib.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
-1 | indexed | vmovdqa | sha2-0.11.1/src/sha512/x86_avx2.rs | sha2::sha512::x86_avx2::compress
-1 | indexed | vpaddq | library/core/src/../../stdarch/crates/core_arch/src/x86/sse2.rs | sha2::sha512::x86_avx2::compress
+1 | indexed | vmovdqa | sha2-0.11.3/src/sha512/x86_avx2.rs | sha2::sha512::x86_avx2::compress
 1 | indirect | callq | core/src/generator.rs | <lxmf_vanity_core::generator::CandidateGenerator>::fail
 1 | indirect | callq | core/src/identity.rs | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | indirect | callq | core/src/identity.rs | <lxmf_vanity_core::generator::CandidateGenerator>::blank
@@ -902,9 +942,10 @@ source file | function`. Change a block only after reviewing the difference (see
 15 | indexed | movups | library/core/src/ptr/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 2 | branch | jae | curve25519-dalek-5.1.0/src/edwards.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 2 | branch | jb | library/core/src/slice/iter/macros.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
+2 | branch | je | cpufeatures-0.3.2/src/lib.rs | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
+2 | branch | je | cpufeatures-0.3.2/src/lib.rs | sha2::sha256::compress256
 2 | branch | je | library/alloc/src/vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 2 | branch | je | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
-2 | branch | je | library/core/src/iter/range.rs | sha2::sha512::x86_avx2::compress
 2 | branch | je | library/core/src/slice/iter/macros.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 2 | branch | jne | core/src/generator.rs | lxmf_vanity::run::run
 2 | branch | jne | library/alloc/src/vec/mod.rs | <lxmf_vanity::output::OutputTarget>::save_identity
@@ -933,13 +974,10 @@ source file | function`. Change a block only after reviewing the difference (see
 2 | loop | jne | library/std/src/sync/once_lock.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 21 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 3 | branch | je | library/core/src/iter/range.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
-3 | branch | je | sha2-0.11.1/src/sha256.rs | sha2::sha256::compress256
-3 | branch | je | sha2-0.11.1/src/sha512.rs | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
 3 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <&curve25519_dalek::edwards::EdwardsPoint as core::ops::arith::Add<&curve25519_dalek::backend::serial::curve_models::AffineNielsPoint>>::add
 3 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
 3 | call | <lxmf_vanity_core::identity::Identity>::refresh_signing_half | - | lxmf_vanity::startup_checks
 3 | call | sha2::sha256::compress256 | - | <lxmf_vanity_core::identity::Identity>::refresh_signing_half
-3 | indexed | addq | library/core/src/num/uint_macros.rs | sha2::sha512::x86_avx2::compress
 3 | indexed | movb | library/core/src/ptr/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 3 | indexed | movl | library/core/src/ptr/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 3 | loop | jne | cli/src/search.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
@@ -949,6 +987,7 @@ source file | function`. Change a block only after reviewing the difference (see
 4 | branch | jne | library/core/src/iter/range.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 4 | branch | jne | library/core/src/slice/iter/macros.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 4 | call | <curve25519_dalek::backend::serial::curve_models::ProjectivePoint>::double | - | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
+4 | indexed | addq | library/core/src/num/uint_macros.rs | sha2::sha512::x86_avx2::compress
 4 | indexed | cmpb | subtle-2.6.1/src/lib.rs | <lxmf_vanity_core::identity::Identity>::ct_eq_all
 4 | indexed | movb | curve25519-dalek-5.1.0/src/scalar.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 4 | indexed | movzbl | subtle-2.6.1/src/lib.rs | <lxmf_vanity_core::identity::Identity>::ct_eq_all
@@ -968,6 +1007,8 @@ source file | function`. Change a block only after reviewing the difference (see
 
 ```ct-baseline aarch64-unknown-linux-musl
 1 | branch | b.eq | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
+1 | branch | b.eq | sha2-0.11.3/src/sha256.rs | sha2::sha256::compress256
+1 | branch | b.eq | sha2-0.11.3/src/sha512.rs | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
 1 | branch | b.hi | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::encode::hex_into
 1 | branch | b.hi | library/alloc/src/raw_vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 1 | branch | b.hs | cli/src/encode.rs | lxmf_vanity::encode::hex_into
@@ -988,11 +1029,9 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | branch | cbz | core/src/generator.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | branch | cbz | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
 1 | branch | cbz | library/core/src/iter/range.rs | lxmf_vanity::encode::hex_into
-1 | branch | cbz | sha2-0.11.1/src/sha512.rs | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
 1 | branch | tbnz | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
 1 | branch | tbnz | library/core/src/iter/traits/iterator.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 1 | branch | tbz | library/core/src/iter/traits/iterator.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
-1 | branch | tbz | sha2-0.11.1/src/sha256.rs | sha2::sha256::compress256
 1 | call | <alloc::raw_vec::RawVec<u8>>::grow_one | - | <lxmf_vanity::output::OutputTarget>::save_identity
 1 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | <lxmf_vanity::search::SearchError as alloc::string::SpecToString>::spec_to_string
 1 | call | <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global> | - | lxmf_vanity::encode::hex_into
@@ -1056,10 +1095,10 @@ source file | function`. Change a block only after reviewing the difference (see
 1 | loop | tbnz | library/std/src/sync/once_lock.rs | std::sys::backtrace::__rust_begin_short_backtrace::<<lxmf_vanity::search::Searcher>::run::{closure#1}::{closure#1}, ()>
 1 | loop | tbz | cli/src/output/mod.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
 10 | call | <&curve25519_dalek::backend::serial::u64::field::FieldElement51 as core::ops::arith::Mul>::mul | - | <curve25519_dalek::backend::serial::u64::field::FieldElement51>::pow22501
+2 | branch | b.eq | cpufeatures-0.3.2/src/lib.rs | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
+2 | branch | b.eq | cpufeatures-0.3.2/src/lib.rs | sha2::sha256::compress256
 2 | branch | b.eq | library/alloc/src/vec/mod.rs | lxmf_vanity::sidecar::write_public_identity_info
 2 | branch | b.eq | library/core/src/iter/range.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
-2 | branch | b.eq | sha2-0.11.1/src/sha256.rs | sha2::sha256::compress256
-2 | branch | b.eq | sha2-0.11.1/src/sha512.rs | <ed25519_dalek::hazmat::ExpandedSecretKey as core::convert::From<&[u8; 32]>>::from
 2 | branch | b.hs | curve25519-dalek-5.1.0/src/edwards.rs | <curve25519_dalek::edwards::EdwardsBasepointTable as curve25519_dalek::traits::BasepointTable>::mul_base
 2 | branch | b.hs | library/core/src/iter/adapters/zip.rs | lxmf_vanity::encode::hex_into
 2 | branch | b.ne | library/core/src/slice/iter/macros.rs | <lxmf_vanity::output::OutputTarget>::verify_owned
@@ -1128,6 +1167,9 @@ Both used the RustSec advisory database `9f3c50ad6a9b0dd1c74c5a15e16df52c7e29604
   decision 2026-12-02.**
 - 2026-12-02 13:04 UTC, on curve25519-dalek 5.1.0: `advisories ok`. No unmaintained, unsound or
   yanked crates.
+- 2026-12-16 19:24 UTC, on the dependency update, database
+  `6ec1da012ca7d3ca50dbd106194d42cbf6d84f3b` (2026-12-16T11:38:03+01:00), with a local cargo-deny
+  0.19.5 rather than the pinned release: `advisories ok`. CI runs the pinned 0.22.2.
 
 ### curve25519-dalek 5.0.0 to 5.1.0
 
@@ -1150,3 +1192,26 @@ checked that `build.rs` is byte-identical and that no added line has `unsafe`, `
   multiplication were not verified here.
 - The added source lines contain no `unsafe`, assembly or `include!`. The license file gained one
   copyright line.
+
+### Updates of 2026-12-16
+
+Source diffs of the published crates, read on 2026-12-16 by the implementer (AI-assisted);
+**reviewed by:** not independently reviewed. Checksums are in `Cargo.lock` and `THIRD_PARTY.md`.
+
+- **sha2 0.11.3:** backend selection reworked; the x86 AVX2 SHA-512 backend now also requires
+  BMI1 and BMI2, and a CPU without them uses the portable code. A big-endian AArch64 fix and a
+  refactor of the portable code. Message schedule and table indices come from round counters.
+- **cpufeatures 0.3.2:** a new build script runs the configured `rustc --print target-features`
+  and writes one macro file into `OUT_DIR`, so that feature names this rustc does not know fall
+  back to run-time detection. AArch64 Linux detection also reads `AT_HWCAP2`. Reviewed as
+  build-time code in `THIRD_PARTY.md`.
+- **getrandom 0.4.4:** the Apple backend calls `CCRandomGenerateBytes`. The build script, Linux
+  and Windows backends are unchanged.
+- **block-buffer 0.12.2:** `Sealed::get_pos` is now `unsafe fn` with the same body.
+  **hybrid-array 0.4.16:** `Array::assume_init` is `const` and forgets its input after the copy.
+- **signal-hook-registry 1.4.9:** a QNX flag, deprecation attributes and test changes; the handler
+  code we use is unchanged.
+- **windows-sys and windows-link 0.101.0:** of the symbols we use, only the two NT `BOOLEAN` fields
+  changed type (`u8` instead of `bool`); constants and function signatures are the same apart from
+  literal suffixes. The link macro now declares `unsafe extern` blocks. windows-sys 0.61.2 stays
+  in `Cargo.lock` for `rustix` and `errno`, which no release target compiles on Windows.

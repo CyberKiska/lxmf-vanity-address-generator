@@ -184,7 +184,9 @@ fn benchmark_json_reports_the_status_the_count_and_at_least_the_duration() {
         assert_eq!(code, 0);
         assert_eq!(field(&stdout, "status"), "\"benchmark\"");
         assert!(!stdout.contains("\"address\"") && !stdout.contains("\"error\""));
-        assert!(field(&stdout, "attempts").parse::<u64>().expect("a count") >= 1);
+        // A starved runner may finish no candidate in 50 ms (seen on Windows
+        // CI); search.rs tests the counts themselves.
+        field(&stdout, "attempts").parse::<u64>().expect("a count");
         let elapsed: f64 = field(&stdout, "elapsed_seconds").parse().expect("seconds");
         assert!(elapsed >= 0.05, "elapsed {elapsed}");
         assert_eq!(field(&stdout, "generator"), format!("\"{generator}\""));

@@ -42,8 +42,8 @@ use crate::identity::{CandidateInput, Identity};
 /// Go's `defaultSegmentLength` (`1 << 16`).
 pub const DEFAULT_SEGMENT_LENGTH: u32 = 1 << 16;
 
-/// Bound on seeds waiting in memory. On macOS getrandom 0.4.3 already
-/// splits reads into 256-byte getentropy calls. Keep just one such chunk.
+/// Bound on seeds waiting in memory. On macOS 8 and 64 measured the same
+/// (rust/BENCHMARKS.md), so fewer secrets wait there.
 pub const SEED_BATCH: usize = if cfg!(target_os = "macos") { 8 } else { 64 };
 
 /// How candidates share entropy.

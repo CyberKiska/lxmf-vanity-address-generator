@@ -297,7 +297,8 @@ fn remove_fallback(handle: &OwnedHandle) -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
     }
-    let disposition = FILE_DISPOSITION_INFORMATION { DeleteFile: true };
+    // NT BOOLEAN: 1 is TRUE.
+    let disposition = FILE_DISPOSITION_INFORMATION { DeleteFile: 1 };
     check(set_info_struct(
         raw,
         &disposition,

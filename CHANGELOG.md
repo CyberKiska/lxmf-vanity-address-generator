@@ -2,11 +2,13 @@
 
 All notable user-visible changes are recorded here.
 
-## Unreleased
+## v2.0.1
 
 ### Changed
 
+- Releases publish seven files instead of 37: one zip per platform, `SHA256SUMS` and its Sigstore signature `SHA256SUMS.sigstore.json`. Each zip holds the `lxmf-vanity` executable, its license notices and `build-info.txt`. See [README.md](README.md#install-and-first-run) for verification.
 - Faster Rust search on Apple Silicon in [paired measurements](rust/BENCHMARKS.md). Small attempt caps avoid starting idle workers. On macOS the segmented generator holds up to eight pending signing seeds per worker.
+- Rust dependencies updated: sha2 0.11.3, getrandom 0.4.4 and windows-sys 0.101.0. On macOS keys now come from `CCRandomGenerateBytes` instead of `getentropy`. Both draw from the system random generator.
 - The Go v1 sources and the Makefile are removed from `main`. Go v1 is developed, tested and released only from the `release/v1` branch until 2027-12-31; install it with `go install github.com/CyberKiska/lxmf-vanity-address-generator@v1.0.0` (or the newest v1 patch). The root `go.mod` stays so that `@latest` keeps resolving to v1.
 - CI on `main` no longer runs Go lint, race, fuzz or govulncheck, or the Go leg of the reference checks; `release/v1` runs them.
 

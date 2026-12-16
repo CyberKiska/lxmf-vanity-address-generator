@@ -32,6 +32,10 @@ ALLOWED_LICENSES = {"MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", 
 # One entry per package version with a build script or procedural macro:
 # (what it does, reviewer, review date). A new version needs a new entry.
 BUILD_TIME_REVIEW = {
+    "cpufeatures 0.3.2": (
+        "Build script: runs the configured `rustc --print target-features` for the target "
+        "architecture and writes one generated macro file into `OUT_DIR`, so that feature names "
+        "rustc does not know fall back to runtime detection.", "none (owner decision 2026-12-02)", "-"),
     "curve25519-dalek 5.1.0": (
         "Build script: reads Cargo's target settings and the rustc version (through `rustc_version`) "
         "and emits cfg flags that select the field size and the curve backend. It selects AVX-512 "
@@ -39,7 +43,7 @@ BUILD_TIME_REVIEW = {
     "curve25519-dalek-derive 0.1.1": (
         "Procedural macro: rewrites annotated items into `#[target_feature]` functions and safe "
         "wrappers for the SIMD backends. It only transforms tokens.", "none (owner decision 2026-12-02)", "-"),
-    "getrandom 0.4.3": (
+    "getrandom 0.4.4": (
         "Build script: sets one cfg flag when the memory sanitizer is on.", "none (owner decision 2026-12-02)", "-"),
     "libc 0.2.191": (
         "Build script: runs `rustc --version` and emits cfg flags from the target settings. It runs "

@@ -87,6 +87,29 @@ outstanding reservations are joined.
 | 16 | 64 | 4.114 | 4.116 |
 | 16 | 1,024 | 5.269 | 5.221 |
 
+### Dependency update, 2026-12-16
+
+Apple M1 (4 performance and 4 efficiency cores), macOS 27.2.1, mains power,
+**not idle** (load average 3 to 12). Same procedure, `--workers 1 8 --pairs 6
+--pause 1`. The baseline is `9adf579`. The candidate updates sha2 to 0.11.3 and
+getrandom to 0.4.4, the latter on macOS from `getentropy` to `CCRandomGenerateBytes`.
+
+| Generator | Workload | Workers | Baseline/s | Candidate/s | Ratio | 95% CI |
+|---|---|---:|---:|---:|---:|---:|
+| segmented | A | 1 | 89,566 | 90,114 | 1.008 | 1.000–1.016 |
+| segmented | B | 1 | 89,734 | 89,461 | 0.993 | 0.985–1.002 |
+| segmented | A | 8 | 461,595 | 462,699 | 1.001 | 0.998–1.015 |
+| segmented | B | 8 | 461,641 | 462,642 | 1.002 | 0.986–1.006 |
+| independent | A | 1 | 43,629 | 44,750 | 1.027 | 1.022–1.031 |
+| independent | B | 1 | 43,770 | 44,837 | 1.023 | 1.008–1.031 |
+| independent | A | 8 | 222,555 | 222,555 | 1.008 | 0.995–1.024 |
+| independent | B | 8 | 222,191 | 220,553 | 0.989 | 0.984–1.012 |
+
+No cell is slower. Independent mode reads entropy for every candidate and gains
+about 2.5% with one worker. The same candidate with `SEED_BATCH = 64` on macOS
+gave ratios of 0.990 to 1.010 against eight, and every interval but one
+(segmented B with 8 workers, 1.005–1.113, after one slow baseline run) contains 1.
+
 ## Which changes matter?
 
 A preliminary one-worker screen varied one setting at a time on the baseline.
@@ -116,10 +139,12 @@ CPU target. The fixed-base path uses the precomputed table. Forcing AVX2 for
 unrelated operations would not turn that path into a multi-key SIMD kernel.
 
 On macOS [getrandom 0.4.3](https://docs.rs/getrandom/0.4.3/src/getrandom/backends/getentropy.rs.html)
-splits reads at 256 bytes. Holding eight seeds instead of 64 saves 1,792 bytes
+split reads at 256 bytes. Holding eight seeds instead of 64 saved 1,792 bytes
 of seed storage per worker (28 KiB at 16 workers) without increasing the number
-of system calls per full batch. At most seven unused seeds now wait after a
-successful refill on macOS. Other platforms keep 64 slots. There are no new
+of system calls per full batch. getrandom 0.4.4 fills any length with one
+`CCRandomGenerateBytes` call, and eight seeds still measure the same as 64
+(see [the dependency update](#dependency-update-2026-12-16)). At most seven
+unused seeds wait after a successful refill on macOS. Other platforms keep 64 slots. There are no new
 per-attempt allocations or independent-mode prefetches. Drop clears the seeds
 and uses the existing input and identity destructors.
 
@@ -148,9 +173,9 @@ publish = false
 [dependencies]
 ed25519-dalek = { version = "=3.0.0", features = ["hazmat"] }
 curve25519-dalek = { version = "=5.1.0", default-features = false, features = ["precomputed-tables", "zeroize"] }
-sha2 = "=0.11.1"
+sha2 = "=0.11.3"
 zeroize = "=1.9.2"
-getrandom = "=0.4.3"
+getrandom = "=0.4.4"
 TOML
 sed -n '/^\[profile.release\]/,$p' rust/Cargo.toml >> "$lab/Cargo.toml"
 cargo run --release --offline --manifest-path "$lab/Cargo.toml"

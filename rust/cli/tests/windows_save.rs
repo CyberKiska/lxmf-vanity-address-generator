@@ -1,8 +1,9 @@
 #![cfg(windows)]
 #![expect(clippy::expect_used, reason = "test code")]
 //! Process-level checks of the Windows output policy and the full save path, on a native Windows
-//! host. `LXMF_GO_REFERENCE` (the Go release binary) adds the cross-inspection check, as the
-//! differential CI job does; `LXMF_PYTHON` names the interpreter for the smoke script.
+//! host. `LXMF_GO_REFERENCE` (the Go release binary) adds a manual cross-inspection check; in CI
+//! the conformance suite's differential run has Go inspect saved files. `LXMF_PYTHON` names the
+//! interpreter for the smoke script.
 //!
 //! The binary writes only into a directory this file creates under the system temporary
 //! directory and removes afterwards. Identities are disposable and made here.
