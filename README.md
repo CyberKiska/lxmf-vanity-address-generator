@@ -8,31 +8,37 @@ Python is used for optional verification and reference tests, never in the searc
 
 ## Install and first run
 
-Use the newest binary bundle from [Releases](https://github.com/CyberKiska/lxmf-vanity-address-generator/releases).
-The download names are unchanged from v1: `lxmf-vanity-linux-amd64`,
-`lxmf-vanity-linux-arm64`, `lxmf-vanity-darwin-arm64`, `lxmf-vanity-windows-amd64.exe`
-and `lxmf-vanity-windows-arm64.exe`. Owner-created `vMAJOR.MINOR.PATCH` tags publish
-the same smoke-tested and attested bytes after all gates pass. Release-candidate
-tags (`-rc.N`) are built, checked and attested, but not published.
+Download the zip for your platform from the newest release on
+[Releases](https://github.com/CyberKiska/lxmf-vanity-address-generator/releases):
+`lxmf-vanity-<version>-linux-amd64.zip`, `-linux-arm64`, `-darwin-arm64`,
+`-windows-amd64` or `-windows-arm64`. Each zip holds one folder with the `lxmf-vanity`
+executable (`lxmf-vanity.exe` on Windows), its license notices and `build-info.txt`.
+A release also has `SHA256SUMS`, which lists the zips, and `SHA256SUMS.sigstore.json`,
+the Sigstore signature that the tag's release workflow made for it. Releases are
+immutable. Owner-created `vMAJOR.MINOR.PATCH` tags publish these files after all
+gates pass. Release-candidate tags (`-rc.N`) are built, checked and attested, but
+not published.
 
-Verify the checksum and provenance of the binary you downloaded. On Linux:
+Verify the download with the [GitHub CLI](https://cli.github.com/), in the download
+folder. On Linux, for v2.0.1:
 
 ```bash
-sha256sum -c lxmf-vanity-linux-amd64.sha256
-gh attestation verify ./lxmf-vanity-linux-amd64 --repo CyberKiska/lxmf-vanity-address-generator
-chmod u+x ./lxmf-vanity-linux-amd64
-./lxmf-vanity-linux-amd64 --version
+gh attestation verify SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+  --repo CyberKiska/lxmf-vanity-address-generator --source-ref refs/tags/v2.0.1
+sha256sum --ignore-missing -c SHA256SUMS
+unzip lxmf-vanity-v2.0.1-linux-amd64.zip
+./lxmf-vanity-v2.0.1-linux-amd64/lxmf-vanity --version
 ```
 
-The macOS download targets Apple Silicon (arm64). On macOS use `shasum -a 256 -c <binary>.sha256`. On Windows compare
-`(Get-FileHash <binary>.exe -Algorithm SHA256).Hash` with the bundled `.sha256`
-file, and use the same `gh attestation verify` command. Checksums detect
-corruption; attestations bind bytes to the build. Pull-request artifacts are
-unattested test builds. Next to the binary, every file of a bundle starts with
-the binary's name: the checksum (`.sha256`), the build information
-(`.build-info.txt`) and the license notices (`.LICENSE`,
-`.THIRD_PARTY_LICENSES.txt`, `.RUST_STD_COPYRIGHT.html`, `.RUST_STD_LICENSES.txt`, and on
-Linux `.MUSL_NOTICE.txt`). Read [SECURITY.md](SECURITY.md) before creating an identity.
+On macOS use `shasum -a 256 --ignore-missing -c SHA256SUMS`. On Windows compare
+`(Get-FileHash <zip>).Hash` with the zip's line in `SHA256SUMS`. `gh release verify
+v2.0.1 --repo CyberKiska/lxmf-vanity-address-generator` checks the release itself,
+and each executable is also attested on its own (see [Development and
+distribution](#development-and-distribution)). Checksums detect corruption; the
+signature and the attestations bind the bytes to the tagged build. Pull-request
+artifacts are unattested test builds. Releases up to v2.0.0 published each binary as
+a loose file, with a `.sha256` file and the notices next to it.
+Read [SECURITY.md](SECURITY.md) before creating an identity.
 
 Platforms:
 
@@ -48,14 +54,14 @@ Build from source with the Rust toolchain that `rust/rust-toolchain.toml` pins
 (1.100.1; `rustup` selects it automatically), from the release tag:
 
 ```bash
-git clone --branch v2.0.0 https://github.com/CyberKiska/lxmf-vanity-address-generator.git
+git clone --branch v2.0.1 https://github.com/CyberKiska/lxmf-vanity-address-generator.git
 cd lxmf-vanity-address-generator
 cargo install --locked --path rust/cli
 lxmf-vanity --version
 ```
 
 The command is named `lxmf-vanity`, like the downloads. A source build reports
-`2.0.0`; release bundles report the tag, `v2.0.0`. The attested bundles are the
+`2.0.1`; release builds report the tag, `v2.0.1`. The attested release builds are the
 qualified artifacts: a plain source build on Linux is dynamically linked, and
 `go install` cannot install version 2.
 
@@ -333,7 +339,8 @@ resolving to the newest v1 release. `build_test.py` guards it.
 
 In **Actions → Build binaries → a successful run → Artifacts**, download the
 bundle for Linux or Windows (amd64/arm64) or macOS (arm64). Bundles include checksums,
-build information and license notices, and expire after 60 days. Published releases persist.
+build information, license notices and the zip a release would publish, and expire
+after 60 days. Published releases persist.
 
 Each release target is built twice, on two fresh native runners, offline from
 vendored crates that are checked against `Cargo.lock`, and without CPU-specific
@@ -345,14 +352,16 @@ and RustSec advisories are checked for the same commit. Attestation and release
 require all of these. The build and check jobs hold read permission only; the isolated
 attestation and publication jobs check out nothing and execute no project
 scripts or downloaded binaries. Successful trusted `main` and validated
-release-tag builds receive GitHub build-provenance attestations after those
-gates pass. Verify a downloaded binary with:
+release-tag builds receive GitHub build-provenance attestations for each
+executable and each zip after those gates pass, and a separate one for
+`SHA256SUMS`, whose Sigstore bundle a release publishes. Verify an unpacked
+executable with:
 
 ```bash
-gh attestation verify ./lxmf-vanity-linux-amd64 --repo CyberKiska/lxmf-vanity-address-generator
+gh attestation verify ./lxmf-vanity-v2.0.1-linux-amd64/lxmf-vanity --repo CyberKiska/lxmf-vanity-address-generator
 ```
 
-Checksums detect corruption; provenance verification binds the binary to its
+Checksums detect corruption; provenance verification binds the bytes to their
 build. Pull-request artifacts are test builds and are not attested. Use the
 workflow logs for validation results and `--benchmark` to measure performance
 on your own hardware.
@@ -361,9 +370,8 @@ on your own hardware.
 
 Go v1 is supported until **2027-12-31**. Its patch releases fix only security,
 protocol-correctness and key-loss or recovery problems (see [SECURITY.md](SECURITY.md)).
-Go v1 binaries stay on the Releases page with the same bundle names, and are
-verified the same way; v1 patch releases are not marked "Latest", which stays on
-version 2. The 64-byte identity file format is the same in both versions.
+Go v1 binaries stay on the Releases page as loose files with `.sha256` files;
+v1 patch releases are not marked "Latest", which stays on version 2. The 64-byte identity file format is the same in both versions.
 
 The Go sources are on the `release/v1` branch and in the v1 tags. Install from
 source with Go 1.26.11 or later (releases use Go 1.27.4):
