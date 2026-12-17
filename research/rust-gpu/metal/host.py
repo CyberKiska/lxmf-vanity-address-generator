@@ -1,7 +1,19 @@
-# Host-side math for the Metal prototype (stdlib only).
-#   setup <out.bin> <secret.txt> <T> <prefix> <postfix>
-#   verify <secret.txt> <G>   (reads GPU output on stdin)
-import hashlib, secrets, struct, sys
+"""Public test data for the Metal benchmark. Never use a benchmark identity."""
+
+import hashlib
+import json
+from pathlib import Path
+import re
+import struct
+import sys
+
+
+GOLDEN = Path(__file__).resolve().parents[3] / "testdata/rns-1.4.2-golden.json"
+GOLDEN_SHA256 = "660737db20058733d6d847e4005e59115cc455b7168ce4071e1408cf6001d204"
+# Largest geometry covered by the original M1 study.
+MAX_THREADS = 32768
+MAX_BATCH = 128
+MAX_HITS = 4096
 
 P = 2**255 - 19
 D = (-121665 * pow(121666, P - 2, P)) % P
@@ -77,6 +89,9 @@ def limbs(v): return [(v % P >> o) & ((1 << w) - 1) for o, w in zip(OFF, WID)]
 
 
 def pattern(prefix, postfix):
+    if (not 1 <= len(prefix) + len(postfix) <= 32
+            or not re.fullmatch(r"[0-9a-fA-F]+", prefix + postfix)):
+        raise ValueError("invalid pattern")
     m = ['0'] * 32
     v = ['0'] * 32
     for i, c in enumerate(prefix):
@@ -101,12 +116,22 @@ def pad_schedule():
     return [(k + x) & 0xffffffff for k, x in zip(K, w)]
 
 
-def setup(out, secret, T, prefix, postfix):
-    seed = secrets.token_bytes(32)
-    while True:  # clamped start with room for 2^40 steps of 8
-        k0 = clamp(int.from_bytes(secrets.token_bytes(32), 'little'))
-        if k0 + 8 * 2**40 < 2**255:
-            break
+def public_fixture():
+    data = GOLDEN.read_bytes().replace(b"\r\n", b"\n")
+    if hashlib.sha256(data).hexdigest() != GOLDEN_SHA256:
+        raise ValueError("unexpected public fixture")
+    golden = json.loads(data)
+    scalar = int.from_bytes(bytes.fromhex(golden["x25519_private"]), "little")
+    seed = bytes.fromhex(golden["ed25519_seed"])
+    if address(x25519_pub(scalar), ed25519_pub(seed)).hex() != golden["lxmf_address"]:
+        raise ValueError("fixture mismatch")
+    return scalar, seed
+
+
+def encode_fixture(k0, seed, T, prefix, postfix):
+    """Serialize public test vectors only. Python arithmetic here is variable time."""
+    if not 1 <= T <= MAX_THREADS or len(seed) != 32 or k0 != clamp(k0):
+        raise ValueError("invalid fixture")
     edpub = ed25519_pub(seed)
     q = mul(8 * T, B)  # per-thread step Q' = T*[8]B, affine Niels form
     zi = inv(q[2])
@@ -121,48 +146,97 @@ def setup(out, secret, T, prefix, postfix):
         cols.append(sum((limbs(c) for c in p), []))
         p = add(p, step)
     states = [cols[t][i] for i in range(40) for t in range(T)]
-    with open(out, 'wb') as f:
-        f.write(struct.pack(f'<{len(params)}I', *params))
-        f.write(struct.pack(f'<{len(states)}I', *states))
-    with open(secret, 'w') as f:  # disposable benchmark identity, never used
-        f.write(f'{k0:x} {seed.hex()} {T} {prefix or "-"} {postfix or "-"}\n')
-    print(f'params={len(params)} words, T={T}')
+    if len(params) != 114:
+        raise ValueError("unexpected Metal parameter layout")
+    return struct.pack("<114I", *params) + struct.pack(f"<{len(states)}I", *states)
 
 
-def verify(secret, G):
-    k0h, seedh, T, prefix, postfix = [x if x != '-' else '' for x in open(secret).read().split()]
-    k0, seed, T = int(k0h, 16), bytes.fromhex(seedh), int(T)
+def setup(out, manifest, T, prefix, postfix):
+    # Both paths must be new. The old second file stored a scalar and seed.
+    # Keep the argument position, but write only public experiment settings.
+    binary = encode_fixture(*public_fixture(), T, prefix, postfix)
+    settings = {"fixture": GOLDEN_SHA256, "threads": T, "prefix": prefix, "postfix": postfix}
+    with open(out, "xb") as data, open(manifest, "x", encoding="ascii") as description:
+        data.write(binary)
+        json.dump(settings, description)
+        description.write("\n")
+    print(f"public RNS fixture, params=114 words, T={T}")
+
+
+def settings_from(manifest):
+    with open(manifest, "rb") as f:
+        data = f.read(513)
+    if len(data) > 512:
+        raise ValueError("invalid manifest")
+    settings = json.loads(data)
+    if (type(settings) is not dict or set(settings) != {"fixture", "threads", "prefix", "postfix"}
+            or settings["fixture"] != GOLDEN_SHA256 or type(settings["threads"]) is not int
+            or not 1 <= settings["threads"] <= MAX_THREADS
+            or not all(isinstance(settings[k], str) for k in ("prefix", "postfix"))):
+        raise ValueError("expected a public fixture manifest")
+    prefix, postfix = settings["prefix"], settings["postfix"]
+    pattern(prefix, postfix)
+    return settings["threads"], prefix, postfix
+
+
+def verify(manifest, G):
+    T, prefix, postfix = settings_from(manifest)
+    k0, seed = public_fixture()
     edpub = ed25519_pub(seed)
-    good = bad = dbg_ok = dbg_bad = 0
-    first = None
+    if not 1 <= G <= MAX_BATCH:
+        raise ValueError("invalid batch")
+    debug = set()
+    hits = set()
+    count = None
     for line in sys.stdin:
         f = line.split()
         if not f:
             continue
-        if f[0] == 'dbg':
-            t, words = int(f[1]), [int(x, 16) for x in f[2:10]]
-            ok = struct.pack('<8I', *words) == x25519_pub(k0 + 8 * t)
-            dbg_ok += ok
-            dbg_bad += not ok
-        elif f[0] == 'hit':
-            t, L, j = map(int, f[1:4])
-            k = k0 + 8 * (t + T * (L * G + j))
-            u = x25519_pub(k)
-            a = address(u, edpub)
-            if matches(a, prefix, postfix):
-                good += 1
-                first = first or (k.to_bytes(32, 'little').hex(), seedh, u.hex(), a.hex())
-            else:
-                bad += 1
+        if f[0] == "dbg" and len(f) == 10:
+            t = int(f[1])
+            if t in debug or not 0 <= t < min(T, 4):
+                raise ValueError("unexpected debug record")
+            key = struct.pack("<8I", *(int(word, 16) for word in f[2:]))
+            if key != x25519_pub(k0 + 8 * t):
+                raise ValueError("mismatched key")
+            debug.add(t)
+        elif f[0] == "hitcount" and len(f) == 2 and count is None:
+            count = int(f[1])
+            if not 0 <= count <= MAX_HITS:
+                raise ValueError("invalid hit count")
+        elif f[0] == "hit" and len(f) == 4:
+            t, launch, j = map(int, f[1:])
+            if (count is None or len(hits) >= count or (t, launch, j) in hits
+                    or not 0 <= t < T or not 0 <= j < G or not 0 <= launch < 2**32):
+                raise ValueError("unexpected record")
+            k = k0 + 8 * (t + T * (launch * G + j))
+            if not matches(address(x25519_pub(k), edpub), prefix, postfix):
+                raise ValueError("mismatched address")
+            hits.add((t, launch, j))
+        elif not line.startswith(("device=", "launches=")):
+            raise ValueError("unexpected input")
+    if len(debug) != min(T, 4) or count != len(hits):
+        raise ValueError("incomplete result")
+    print(f"debug u vs CPU: {len(debug)} ok, reported hits verified: {len(hits)}")
+
+
+def main(args):
+    try:
+        if len(args) in (5, 6) and args[0] == "setup":
+            setup(args[1], args[2], int(args[3]), args[4], args[5] if len(args) == 6 else "")
+        elif len(args) == 3 and args[0] == "verify":
+            verify(args[1], int(args[2]))
         else:
-            print(line.rstrip())
-    print(f'debug u vs CPU: {dbg_ok} ok, {dbg_bad} bad; hits verified on CPU: {good} ok, {bad} bad')
-    if first:
-        print('first', *first)
+            print("usage: host.py setup OUT MANIFEST T PREFIX [POSTFIX] | verify MANIFEST G",
+                  file=sys.stderr)
+            return 2
+    except (ValueError, OSError, struct.error, KeyError):
+        # Never echo input records, paths, legacy secrets or parse exceptions.
+        print("Metal fixture or report rejected. Use a new public setup and matching host.",
+              file=sys.stderr)
+        return 1
+    return 0
 
 
-if __name__ == '__main__':
-    if sys.argv[1] == 'setup':
-        setup(sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5], sys.argv[6] if len(sys.argv) > 6 else '')
-    else:
-        verify(sys.argv[2], int(sys.argv[3]))
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

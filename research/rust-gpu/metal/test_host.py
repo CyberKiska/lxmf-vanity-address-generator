@@ -1,0 +1,106 @@
+"""Offline checks for the research host. All key bytes are public test vectors."""
+
+import io
+import json
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import host
+
+
+class PublicFixtureTests(unittest.TestCase):
+    def test_public_corpus(self):
+        corpus = json.loads((host.GOLDEN.parent / "rns-identity-vectors.json").read_bytes())
+        self.assertEqual(len(corpus["vectors"]), 131)
+        for index, vector in enumerate(corpus["vectors"]):
+            with self.subTest(index=index):
+                raw = bytes.fromhex(vector["raw"])
+                scalar = int.from_bytes(raw[:32], "little")
+                self.assertEqual(host.clamp(scalar).to_bytes(32, "little") + raw[32:],
+                                 bytes.fromhex(vector["private"]))
+                x = host.x25519_pub(scalar)
+                ed = host.ed25519_pub(raw[32:])
+                self.assertEqual((x + ed).hex(), vector["public"])
+                self.assertEqual(host.address(x, ed).hex(), vector["address"])
+
+    def test_pattern_boundaries(self):
+        for prefix, postfix in [("", ""), ("f" * 32, "0"), ("g", ""), ("", " a")]:
+            with self.assertRaises(ValueError):
+                host.pattern(prefix, postfix)
+        address = "FAE321C442E3C9BDCD7A3E79D850E03C"
+        for cut in range(33):
+            mask, pattern = host.pattern(address[:cut], address[cut:])
+            self.assertEqual(mask, (0xffffffff,) * 4)
+            self.assertEqual(struct.pack(">4I", *pattern), bytes.fromhex(address))
+        mask, pattern = host.pattern("F", "c")
+        self.assertEqual(mask, (0xf0000000, 0, 0, 0xf))
+        self.assertEqual(pattern, (0xf0000000, 0, 0, 0xc))
+
+    def test_reject_changed_golden_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            other = Path(d) / "golden.json"
+            other.write_bytes(host.GOLDEN.read_bytes() + b" ")
+            with patch.object(host, "GOLDEN", other), self.assertRaises(ValueError):
+                host.public_fixture()
+
+
+class ReportTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.binary = Path(work.name) / "sample.bin"
+        self.manifest = Path(work.name) / "sample.json"
+        with redirect_stdout(io.StringIO()):
+            host.setup(self.binary, self.manifest, 1, "f", "c")
+        self.golden = json.loads(host.GOLDEN.read_bytes())
+        words = struct.unpack("<8I", bytes.fromhex(self.golden["x25519_public"]))
+        self.debug = "dbg 0 " + " ".join(f"{x:08x}" for x in words) + "\n"
+        self.good = self.debug + "hitcount 1\nhit 0 0 0\n"
+
+    def check_report(self, text, valid=False):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr), patch("sys.stdin", io.StringIO(text)):
+            status = host.main(["verify", self.manifest, "1"])
+        self.assertEqual(status, 0 if valid else 1)
+        self.assertEqual(bool(stdout.getvalue()), valid)
+        self.assertEqual(bool(stderr.getvalue()), not valid)
+        for value in ("do-not-echo", self.golden["x25519_private"], self.golden["ed25519_seed"]):
+            self.assertNotIn(value, stdout.getvalue() + stderr.getvalue())
+
+    def test_setup_is_public_and_exclusive(self):
+        self.assertEqual(json.loads(self.manifest.read_bytes()), {
+            "threads": 1, "prefix": "f", "postfix": "c", "fixture": host.GOLDEN_SHA256,
+        })
+        binary = self.binary.read_bytes()
+        for field in ("x25519_private", "ed25519_seed"):
+            self.assertNotIn(bytes.fromhex(self.golden[field]), binary)
+        with self.assertRaises(FileExistsError):
+            host.setup(self.binary, self.manifest, 1, "e", "")
+        self.assertEqual(self.binary.read_bytes(), binary)
+        self.check_report(self.good, valid=True)
+
+    def test_reject_old_secret_or_oversized_manifest(self):
+        for data in ("do-not-echo 00 1 f c", " " * 513):
+            self.manifest.write_text(data)
+            self.check_report(self.good)
+
+    def test_reject_incomplete_excess_and_wrong_records(self):
+        for report in ("", self.debug, self.good + "do-not-echo\n",
+                       self.debug + self.good, self.good.replace("hitcount 1", "hitcount 4097"),
+                       self.good.replace("hitcount 1", "hitcount 2") + "hit 0 0 0\n",
+                       self.good.replace("hit 0", "hit -1"), self.good.replace("hit 0", "hit 1"),
+                       self.good.replace("hit 0 0 0", "hit 0 0 1"),
+                       self.good.replace("hit 0 0 0", "hit 0 1 0"),
+                       self.good.replace(self.debug, "dbg 0" + " 00000000" * 8 + "\n")):
+            with self.subTest(report=report):
+                self.check_report(report)
+
+
+if __name__ == "__main__":
+    unittest.main()
