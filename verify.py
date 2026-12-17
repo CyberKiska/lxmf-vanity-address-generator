@@ -3,7 +3,7 @@
 
 Install cryptography and rns. Use --expect-rns-version for an optional CI pin;
 --manual-only explicitly omits reference verification. Python is never needed
-by the Go search executable.
+by the Rust search executable.
 """
 
 import argparse
@@ -208,16 +208,26 @@ def main():
     except (OSError, ValueError) as exc:
         print(f"Verification failed: {exc}", file=sys.stderr)
         return 1
-    except ImportError as exc:
-        print(f"Missing verification dependency: {exc}", file=sys.stderr)
+
+
+def report_provider_error(provider, exc):
+    # Exception messages and import names can contain private input or exports.
+    error_type = type(exc).__name__
+    if isinstance(exc, ImportError):
+        print(f"Missing verification dependency for {provider}: {error_type}", file=sys.stderr)
         return 2
+    print(f"{provider} verification failed: {error_type}", file=sys.stderr)
+    return 1
 
 
 def verify_identity(args):
     filepath = args.identity_file
     identity = load_identity_binary(filepath)
     raw_private = identity["x25519_private"] + identity["ed25519_seed"]
-    address, identity_hash, public_key = compute_lxmf_address(identity)
+    try:
+        address, identity_hash, public_key = compute_lxmf_address(identity)
+    except Exception as exc:
+        return report_provider_error("cryptography", exc)
     print(f"File: {filepath!r} (64-byte private identity; secret bytes hidden)")
     print(f"Identity Hash: {identity_hash.hex()}")
     print(f"LXMF Address: {address.hex()}")
@@ -232,9 +242,7 @@ def verify_identity(args):
     try:
         result = verify_with_reticulum(raw_private, args.provider)
     except Exception as exc:
-        # Upstream exceptions can contain private input bytes or exports.
-        print(f"Reticulum verification failed: {type(exc).__name__}", file=sys.stderr)
-        return 1
+        return report_provider_error("Reticulum", exc)
     if result is None:
         print("Reticulum is not installed; compatibility was NOT verified.", file=sys.stderr)
         return 2
@@ -249,8 +257,9 @@ def verify_identity(args):
         "hash_from_name_and_identity": result["name_destination_hash"] == address,
         "signature round-trip": result["signature_roundtrip"],
         "encryption round-trip": result["encryption_roundtrip"],
-        "metadata": metadata_result is not False,
     }
+    if metadata_result is not None:
+        checks["metadata"] = metadata_result
     if args.expect_rns_version:
         checks[f"RNS version is exactly {args.expect_rns_version}"] = result["version"] == args.expect_rns_version
     for name, passed in checks.items():
