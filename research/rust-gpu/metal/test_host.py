@@ -1,10 +1,13 @@
 """Offline checks for the research host. All key bytes are public test vectors."""
 
+import hashlib
 import io
 import json
+import os
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -61,7 +64,9 @@ class ReportTests(unittest.TestCase):
         self.golden = json.loads(host.GOLDEN.read_bytes())
         words = struct.unpack("<8I", bytes.fromhex(self.golden["x25519_public"]))
         self.debug = "dbg 0 " + " ".join(f"{x:08x}" for x in words) + "\n"
-        self.good = self.debug + "hitcount 1\nhit 0 0 0\n"
+        digest = hashlib.sha256(self.binary.read_bytes()).hexdigest()
+        self.header = f"launches=4 candidates=4 T=1 G=1 setup={digest}\n"
+        self.good = self.header + self.debug + "hitcount 1\nhit 0 0 0\n"
 
     def check_report(self, text, valid=False):
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -90,8 +95,20 @@ class ReportTests(unittest.TestCase):
             self.manifest.write_text(data)
             self.check_report(self.good)
 
+    def test_reject_mismatched_setup(self):
+        settings = json.loads(self.manifest.read_bytes())
+        settings["postfix"] = ""
+        self.manifest.write_text(json.dumps(settings))
+        self.check_report(self.good)
+
     def test_reject_incomplete_excess_and_wrong_records(self):
-        for report in ("", self.debug, self.good + "do-not-echo\n",
+        for report in ("", self.debug, self.header, self.good[len(self.header):],
+                       self.good.replace("setup=", "setup=0"),
+                       self.good.replace("T=1 G=1", "T=1 G=2"),
+                       self.good.replace("candidates=4", "candidates=5"),
+                       self.good.replace("launches=4 candidates=4", "launches=4294967296 candidates=4294967296"),
+                       self.good.replace("hit 0 0 0", "hit 0 4 0"),
+                       self.header + self.debug + "hitcount 0\n", self.good + "do-not-echo\n",
                        self.debug + self.good, self.good.replace("hitcount 1", "hitcount 4097"),
                        self.good.replace("hitcount 1", "hitcount 2") + "hit 0 0 0\n",
                        self.good.replace("hit 0", "hit -1"), self.good.replace("hit 0", "hit 1"),
@@ -100,6 +117,36 @@ class ReportTests(unittest.TestCase):
                        self.good.replace(self.debug, "dbg 0" + " 00000000" * 8 + "\n")):
             with self.subTest(report=report):
                 self.check_report(report)
+
+
+@unittest.skipUnless(os.environ.get("METAL_HOST"), "set METAL_HOST to test the compiled Swift host")
+class SwiftInputTests(unittest.TestCase):
+    """Invalid inputs must be rejected before device creation, even on a headless runner."""
+
+    def reject(self, *args, reason):
+        result = subprocess.run([os.environ["METAL_HOST"], *args], capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(reason, result.stderr)
+
+    def test_arguments(self):
+        self.reject(reason=b"usage:")
+        for args in (("nan", "1"), ("inf", "1"), ("-1", "1"), ("0", "1"),
+                     ("1", "0"), ("1", "129"), ("1", "8", "unknown")):
+            self.reject("setup", "shader", *args, reason=b"usage:")
+
+    def test_layout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory) / "fixture"
+            sample = host.encode_fixture(*host.public_fixture(), 1, "f", "")
+            for broken, reason in [
+                (b"", b"public fixture"), (sample[:-len(host.PUBLIC_TAG)], b"public fixture"),
+                (sample[:-1], b"public fixture"), (sample[:-9] + host.PUBLIC_TAG, b"length"),
+                (b"\xff" * 4 + sample[4:], b"length"), (bytes(4) + sample[4:], b"length"),
+                (sample + host.PUBLIC_TAG, b"length"),
+            ]:
+                file.write_bytes(broken)
+                self.reject(file, "shader", "1", "8", reason=reason)
 
 
 if __name__ == "__main__":

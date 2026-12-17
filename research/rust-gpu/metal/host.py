@@ -14,6 +14,7 @@ GOLDEN_SHA256 = "660737db20058733d6d847e4005e59115cc455b7168ce4071e1408cf6001d20
 MAX_THREADS = 32768
 MAX_BATCH = 128
 MAX_HITS = 4096
+PUBLIC_TAG = b"LXMFPUB1"
 
 P = 2**255 - 19
 D = (-121665 * pow(121666, P - 2, P)) % P
@@ -148,7 +149,7 @@ def encode_fixture(k0, seed, T, prefix, postfix):
     states = [cols[t][i] for i in range(40) for t in range(T)]
     if len(params) != 114:
         raise ValueError("unexpected Metal parameter layout")
-    return struct.pack("<114I", *params) + struct.pack(f"<{len(states)}I", *states)
+    return struct.pack("<114I", *params) + struct.pack(f"<{len(states)}I", *states) + PUBLIC_TAG
 
 
 def setup(out, manifest, T, prefix, postfix):
@@ -179,45 +180,49 @@ def settings_from(manifest):
     return settings["threads"], prefix, postfix
 
 
+def record(expression):
+    # Even a broken host can supply at most one bounded line at each position.
+    line = sys.stdin.readline(257)
+    match = re.fullmatch(expression + r"\n", line)
+    if not match:
+        raise ValueError("missing or malformed record")
+    return match.groups()
+
+
 def verify(manifest, G):
     T, prefix, postfix = settings_from(manifest)
-    k0, seed = public_fixture()
-    edpub = ed25519_pub(seed)
     if not 1 <= G <= MAX_BATCH:
         raise ValueError("invalid batch")
-    debug = set()
+    fields = record(r"launches=([0-9]+) candidates=([0-9]+) T=([0-9]+) G=([0-9]+) setup=([a-f0-9]{64})")
+    launches, count, lanes, batch = map(int, fields[:4])
+    if ((lanes, batch) != (T, G) or launches % 4 or count != launches * T * G
+            or not 0 < count < 2**32):
+        raise ValueError("inconsistent report dimensions")
+    k0, seed = public_fixture()
+    expected = hashlib.sha256(encode_fixture(k0, seed, T, prefix, postfix)).hexdigest()
+    if fields[4] != expected:
+        raise ValueError("wrong setup")
+    for t in range(min(T, 4)):
+        words, = record(rf"dbg {t}((?: [a-f0-9]{{8}}){{8}})")
+        key = struct.pack("<8I", *(int(word, 16) for word in words.split()))
+        if key != x25519_pub(k0 + 8 * t):
+            raise ValueError("mismatched key")
+    reported = int(record(r"hitcount ([0-9]+)")[0])
+    if reported > min(MAX_HITS, count):
+        raise ValueError("invalid hit count")
+    edpub = ed25519_pub(seed)
     hits = set()
-    count = None
-    for line in sys.stdin:
-        f = line.split()
-        if not f:
-            continue
-        if f[0] == "dbg" and len(f) == 10:
-            t = int(f[1])
-            if t in debug or not 0 <= t < min(T, 4):
-                raise ValueError("unexpected debug record")
-            key = struct.pack("<8I", *(int(word, 16) for word in f[2:]))
-            if key != x25519_pub(k0 + 8 * t):
-                raise ValueError("mismatched key")
-            debug.add(t)
-        elif f[0] == "hitcount" and len(f) == 2 and count is None:
-            count = int(f[1])
-            if not 0 <= count <= MAX_HITS:
-                raise ValueError("invalid hit count")
-        elif f[0] == "hit" and len(f) == 4:
-            t, launch, j = map(int, f[1:])
-            if (count is None or len(hits) >= count or (t, launch, j) in hits
-                    or not 0 <= t < T or not 0 <= j < G or not 0 <= launch < 2**32):
-                raise ValueError("unexpected record")
-            k = k0 + 8 * (t + T * (launch * G + j))
-            if not matches(address(x25519_pub(k), edpub), prefix, postfix):
-                raise ValueError("mismatched address")
-            hits.add((t, launch, j))
-        elif not line.startswith(("device=", "launches=")):
-            raise ValueError("unexpected input")
-    if len(debug) != min(T, 4) or count != len(hits):
-        raise ValueError("incomplete result")
-    print(f"debug u vs CPU: {len(debug)} ok, reported hits verified: {len(hits)}")
+    for _ in range(reported):
+        t, launch, j = map(int, record(r"hit ([0-9]+) ([0-9]+) ([0-9]+)"))
+        if t >= T or launch >= launches or j >= G or (t, launch, j) in hits:
+            raise ValueError("unexpected record")
+        k = k0 + 8 * (t + T * (launch * G + j))
+        if not matches(address(x25519_pub(k), edpub), prefix, postfix):
+            raise ValueError("mismatched address")
+        hits.add((t, launch, j))
+    if sys.stdin.read(1) or matches(address(x25519_pub(k0), edpub), prefix, postfix) != ((0, 0, 0) in hits):
+        raise ValueError("trailing records or incorrect first fixture result")
+    print(f"debug u vs CPU: {min(T, 4)} ok, reported hits verified: {len(hits)}")
 
 
 def main(args):

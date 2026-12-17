@@ -1,65 +1,182 @@
-// usage: host <setup.bin> <walk.metal> <seconds> <G> [both|ec|hash]
+// Public benchmark fixtures only. Usage: host setup.bin walk.metal seconds G [both|ec|hash]
+import CryptoKit
 import Foundation
 import Metal
 
-let a = CommandLine.arguments
-let seconds = Double(a[3])!, g = Int(a[4])!
-let words: [UInt32] = try Data(contentsOf: URL(fileURLWithPath: a[1])).withUnsafeBytes { Array($0.bindMemory(to: UInt32.self)) }
-let nParams = 114, T = Int(words[0])
-let dev = MTLCreateSystemDefaultDevice()!
-let opts = MTLCompileOptions()
-opts.preprocessorMacros = ["G": NSNumber(value: g)]
-let lib = try dev.makeLibrary(source: String(contentsOfFile: a[2], encoding: .utf8), options: opts)
-let pso = try dev.makeComputePipelineState(function: lib.makeFunction(name: "walk")!)
-let params = dev.makeBuffer(bytes: Array(words[0..<nParams]), length: nParams * 4)!
-let states = dev.makeBuffer(bytes: Array(words[nParams...]), length: T * 160, options: .storageModeShared)!
-let hits = dev.makeBuffer(length: 4 * (1 + 3 * 4096), options: .storageModeShared)!
-memset(hits.contents(), 0, hits.length)
-let dbg = dev.makeBuffer(length: 4 * 32, options: .storageModeShared)!
-let queue = dev.makeCommandQueue()!
-let hashFn = lib.makeFunction(name: "hash")
-let hpso = try hashFn.map { try dev.makeComputePipelineState(function: $0) }
-let ubuf = dev.makeBuffer(length: max(4, T * g * 32), options: .storageModePrivate)!
-let mode = a.count > 5 ? a[5] : "both"  // both | ec | hash (timing of one stage)
-let tg = min(pso.maxTotalThreadsPerThreadgroup, 256)
-print("device=\(dev.name) T=\(T) G=\(g) threadgroup=\(tg) simd=\(pso.threadExecutionWidth) maxTG=\(pso.maxTotalThreadsPerThreadgroup)")
+private let parameterBytes = 114 * 4
+private let stateBytesPerLane = 40 * 4
+private let hitLimit = 4096
+private let maxLanes = 32768
+private let publicTag = Data("LXMFPUB1".utf8)
 
-var launch: UInt32 = 0
-var gpuTime = 0.0
-var last: MTLCommandBuffer? = nil
-let t0 = Date()
-while Date().timeIntervalSince(t0) < seconds {
-    let cb = queue.makeCommandBuffer()!
-    for _ in 0..<4 {  // sequential dispatches: each continues the previous walk state
-        let enc = cb.makeComputeCommandEncoder()!
-        enc.setBuffer(ubuf, offset: 0, index: 5)
-        enc.setComputePipelineState(pso)
-        enc.setBuffer(states, offset: 0, index: 0)
-        enc.setBuffer(params, offset: 0, index: 1)
-        enc.setBuffer(hits, offset: 0, index: 2)
-        enc.setBuffer(dbg, offset: 0, index: 3)
-        var l = launch
-        enc.setBytes(&l, length: 4, index: 4)
-        if mode != "hash" { enc.dispatchThreads(MTLSize(width: T, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: tg, height: 1, depth: 1)) }
-        if let hp = hpso, mode != "ec" {
-            enc.setComputePipelineState(hp)
-            enc.memoryBarrier(scope: .buffers)
-            enc.dispatchThreads(MTLSize(width: T * g, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(hp.maxTotalThreadsPerThreadgroup, 256), height: 1, depth: 1))
-        }
-        enc.endEncoding()
-        launch += 1
-    }
-    cb.addCompletedHandler { cb in gpuTime += cb.gpuEndTime - cb.gpuStartTime }
-    cb.commit()
-    last?.waitUntilCompleted()
-    last = cb
+struct Failure: Error {
+    let message: String
+    init(_ message: String) { self.message = message }
 }
-last?.waitUntilCompleted()
-let wall = Date().timeIntervalSince(t0)
-let total = Double(T) * Double(g) * Double(launch)
-print(String(format: "launches=%d candidates=%.0f wall=%.2fs rate=%.1fM/s (gpu-busy %.2fs -> %.1fM/s)", launch, total, wall, total / wall / 1e6, gpuTime, total / gpuTime / 1e6))
-let d = dbg.contents().bindMemory(to: UInt32.self, capacity: 32)
-for t in 0..<4 { print("dbg \(t) " + (0..<8).map { String(format: "%08x", d[t * 8 + $0]) }.joined(separator: " ")) }
-let h = hits.contents().bindMemory(to: UInt32.self, capacity: 1 + 3 * 4096)
-print("hitcount \(h[0])")
-for i in 0..<min(Int(h[0]), 4096) { print("hit \(h[1 + 3 * i]) \(h[2 + 3 * i]) \(h[3 + 3 * i])") }
+
+enum Stage: String { case both, ec, hash }
+
+func readSetup(_ path: String) throws -> (Data, Int) {
+    let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    guard fd >= 0 else { throw Failure("cannot open setup") }
+    let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    defer { try? file.close() }
+    var info = stat()
+    let maxSize = parameterBytes + maxLanes * stateBytesPerLane + publicTag.count
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+          info.st_size > parameterBytes, info.st_size <= maxSize,
+          let data = try file.read(upToCount: Int(info.st_size) + 1),
+          data.count == info.st_size, data.suffix(publicTag.count) == publicTag else {
+        throw Failure("expected a bounded public fixture from host.py setup")
+    }
+    let lanes = data.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self))) }
+    guard (1...maxLanes).contains(lanes),
+          data.count == parameterBytes + stateBytesPerLane * lanes + publicTag.count else {
+        throw Failure("invalid setup length or lane count")
+    }
+    return (data, lanes)
+}
+
+func hexDigest(_ data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
+func finish(_ buffer: MTLCommandBuffer) throws -> Double {
+    buffer.waitUntilCompleted()
+    guard buffer.status == .completed, buffer.error == nil else {
+        throw Failure("Metal command failed, discarding the run")
+    }
+    return buffer.gpuEndTime - buffer.gpuStartTime
+}
+
+func report(_ hits: MTLBuffer, _ debug: MTLBuffer, _ launches: Int, _ lanes: Int,
+            _ batch: Int, _ digest: String) throws {
+    let h = hits.contents().bindMemory(to: UInt32.self, capacity: 1 + 3 * hitLimit)
+    let count = Int(h[0])
+    guard count <= hitLimit else { throw Failure("hit buffer overflow, discarding the run") }
+    var seen = Set<Int>()
+    for i in 0..<count {
+        let t = Int(h[1 + 3 * i]), l = Int(h[2 + 3 * i]), j = Int(h[3 + 3 * i])
+        guard t < lanes, l < launches, j < batch,
+              seen.insert((l * batch + j) * lanes + t).inserted else {
+            throw Failure("invalid or duplicate GPU result")
+        }
+    }
+    let d = debug.contents().bindMemory(to: UInt32.self, capacity: 32)
+    print("launches=\(launches) candidates=\(lanes * batch * launches) T=\(lanes) G=\(batch) setup=\(digest)")
+    for t in 0..<min(lanes, 4) {
+        print("dbg \(t) " + (0..<8).map { String(format: "%08x", d[t * 8 + $0]) }.joined(separator: " "))
+    }
+    print("hitcount \(count)")
+    for i in 0..<count { print("hit \(h[1 + 3 * i]) \(h[2 + 3 * i]) \(h[3 + 3 * i])") }
+}
+
+func run(_ a: [String]) throws {
+    guard (5...6).contains(a.count), let seconds = Double(a[3]), seconds.isFinite, seconds > 0,
+          let batch = Int(a[4]), (1...128).contains(batch),
+          let stage = Stage(rawValue: a.count == 6 ? a[5] : "both") else {
+        throw Failure("usage: host setup.bin walk.metal seconds G [both|ec|hash]")
+    }
+    let (data, lanes) = try readSetup(a[1])
+    let digest = hexDigest(data)
+    // With the checked dimensions, all shader word indices fit in UInt32.
+    let slots = lanes * batch
+    let stateBytes = lanes * stateBytesPerLane
+    let publicKeyBytes = slots * 32
+    guard let device = MTLCreateSystemDefaultDevice() else { throw Failure("no Metal device") }
+    guard max(stateBytes, publicKeyBytes, (1 + 3 * hitLimit) * 4) <= device.maxBufferLength else {
+        throw Failure("fixture exceeds the Metal buffer limit")
+    }
+    let options = MTLCompileOptions()
+    options.preprocessorMacros = ["G": NSNumber(value: batch)]
+    let source = try String(contentsOfFile: a[2], encoding: .utf8)
+    let library = try device.makeLibrary(source: source, options: options)
+    guard let walk = library.makeFunction(name: "walk"), let hash = library.makeFunction(name: "hash") else {
+        throw Failure("missing Metal kernels")
+    }
+    let curve = try device.makeComputePipelineState(function: walk)
+    let hashing = try device.makeComputePipelineState(function: hash)
+    guard let params = device.makeBuffer(length: parameterBytes, options: .storageModeShared),
+          let states = device.makeBuffer(length: stateBytes, options: .storageModeShared),
+          let hits = device.makeBuffer(length: 4 * (1 + 3 * hitLimit), options: .storageModeShared),
+          let debug = device.makeBuffer(length: 4 * 32, options: .storageModeShared),
+          let keys = device.makeBuffer(length: publicKeyBytes, options: .storageModePrivate),
+          let queue = device.makeCommandQueue() else { throw Failure("Metal allocation failed") }
+    // Copy the two checked ranges once. The trailing public format tag stays on the CPU.
+    data.copyBytes(to: UnsafeMutableRawBufferPointer(start: params.contents(), count: parameterBytes),
+                   from: 0..<parameterBytes)
+    data.copyBytes(to: UnsafeMutableRawBufferPointer(start: states.contents(), count: stateBytes),
+                   from: parameterBytes..<(parameterBytes + stateBytes))
+    memset(hits.contents(), 0, hits.length)
+    memset(debug.contents(), 0, debug.length)
+    if stage == .hash {
+        // Stage-only timing uses a defined synthetic buffer. It cannot produce a verified report.
+        guard let cb = queue.makeCommandBuffer(), let blit = cb.makeBlitCommandEncoder() else {
+            throw Failure("cannot initialize synthetic input")
+        }
+        blit.fill(buffer: keys, range: 0..<keys.length, value: 0)
+        blit.endEncoding()
+        cb.commit()
+        _ = try finish(cb)
+    }
+
+    func group(_ p: MTLComputePipelineState) -> MTLSize {
+        MTLSize(width: min(p.maxTotalThreadsPerThreadgroup, 256), height: 1, depth: 1)
+    }
+    var launches = 0
+    var gpuTime = 0.0
+    var previous: MTLCommandBuffer?
+    let start = DispatchTime.now().uptimeNanoseconds
+    func elapsed() -> Double { Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9 }
+    repeat {
+        // Even if every slot increments the atomic counter, it must never wrap.
+        guard launches + 4 <= Int(UInt32.max) / slots else {
+            throw Failure("run exceeds the 32-bit counter budget")
+        }
+        guard let cb = queue.makeCommandBuffer() else { throw Failure("no command buffer") }
+        for _ in 0..<4 {
+            guard let enc = cb.makeComputeCommandEncoder() else { throw Failure("no command encoder") }
+            enc.setBuffer(states, offset: 0, index: 0)
+            enc.setBuffer(params, offset: 0, index: 1)
+            enc.setBuffer(hits, offset: 0, index: 2)
+            enc.setBuffer(debug, offset: 0, index: 3)
+            var launch = UInt32(launches)
+            enc.setBytes(&launch, length: 4, index: 4)
+            enc.setBuffer(keys, offset: 0, index: 5)
+            if stage != .hash {
+                enc.setComputePipelineState(curve)
+                enc.dispatchThreads(MTLSize(width: lanes, height: 1, depth: 1),
+                                    threadsPerThreadgroup: group(curve))
+            }
+            if stage != .ec {
+                enc.setComputePipelineState(hashing)
+                if stage == .both { enc.memoryBarrier(scope: .buffers) }
+                enc.dispatchThreads(MTLSize(width: slots, height: 1, depth: 1),
+                                    threadsPerThreadgroup: group(hashing))
+            }
+            enc.endEncoding()
+            launches += 1
+        }
+        cb.commit()
+        if let previous { gpuTime += try finish(previous) }
+        previous = cb
+    } while elapsed() < seconds
+    if let previous { gpuTime += try finish(previous) }
+    let wall = elapsed()
+    if stage == .both {
+        try report(hits, debug, launches, lanes, batch, digest)
+    }
+    let timing = "device=\(device.name) stage=\(stage.rawValue) slots=\(slots * launches) "
+        + "simd=\(curve.threadExecutionWidth)/\(hashing.threadExecutionWidth) "
+        + String(format: "wall=%.6fs gpu-busy=%.6fs rate=%.2fM slots/s\n",
+                 wall, gpuTime, Double(slots * launches) / wall / 1e6)
+    FileHandle.standardError.write(Data(timing.utf8))
+}
+
+do {
+    try run(CommandLine.arguments)
+} catch {
+    let message = (error as? Failure)?.message ?? "setup read or Metal compilation failed"
+    FileHandle.standardError.write(Data("Metal benchmark failed: \(message)\n".utf8))
+    exit(1)
+}
