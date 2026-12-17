@@ -72,12 +72,19 @@ func report(_ hits: MTLBuffer, _ debug: MTLBuffer, _ launches: Int, _ lanes: Int
 }
 
 func run(_ a: [String]) throws {
-    guard (5...6).contains(a.count), let seconds = Double(a[3]), seconds.isFinite, seconds > 0,
+    let audit = a.count == 5 && a[3] == "audit"
+    guard (5...6).contains(a.count), let seconds = Double(audit ? "1" : a[3]), seconds.isFinite, seconds > 0,
           let batch = Int(a[4]), (1...128).contains(batch),
           let stage = Stage(rawValue: a.count == 6 ? a[5] : "both") else {
-        throw Failure("usage: host setup.bin walk.metal seconds G [both|ec|hash]")
+        throw Failure("usage: host setup.bin walk.metal seconds G [both|ec|hash] or host setup.bin walk.metal audit G")
     }
     let (data, lanes) = try readSetup(a[1])
+    if audit {
+        switch (lanes, batch) {
+        case (1, 1), (33, 8), (4, 128): break
+        default: throw Failure("unknown audit fixture geometry")
+        }
+    }
     let digest = hexDigest(data)
     // With the checked dimensions, all shader word indices fit in UInt32.
     let slots = lanes * batch
@@ -109,6 +116,14 @@ func run(_ a: [String]) throws {
                    from: parameterBytes..<(parameterBytes + stateBytes))
     memset(hits.contents(), 0, hits.length)
     memset(debug.contents(), 0, debug.length)
+    // Only fixed public tests copy the private-storage buffer back. Preserve the
+    // same buffer bindings and pipeline as the benchmark, including the barrier.
+    var readback: MTLBuffer?
+    var snapshots = [String]()
+    if audit {
+        readback = device.makeBuffer(length: publicKeyBytes, options: .storageModeShared)
+        guard readback != nil else { throw Failure("cannot allocate test readback") }
+    }
     if stage == .hash {
         // Stage-only timing uses a defined synthetic buffer. It cannot produce a verified report.
         guard let cb = queue.makeCommandBuffer(), let blit = cb.makeBlitCommandEncoder() else {
@@ -128,13 +143,14 @@ func run(_ a: [String]) throws {
     var previous: MTLCommandBuffer?
     let start = DispatchTime.now().uptimeNanoseconds
     func elapsed() -> Double { Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9 }
+    let dispatches = audit ? 1 : 4
     repeat {
         // Even if every slot increments the atomic counter, it must never wrap.
-        guard launches + 4 <= Int(UInt32.max) / slots else {
+        guard launches + dispatches <= Int(UInt32.max) / slots else {
             throw Failure("run exceeds the 32-bit counter budget")
         }
         guard let cb = queue.makeCommandBuffer() else { throw Failure("no command buffer") }
-        for _ in 0..<4 {
+        for _ in 0..<dispatches {
             guard let enc = cb.makeComputeCommandEncoder() else { throw Failure("no command encoder") }
             enc.setBuffer(states, offset: 0, index: 0)
             enc.setBuffer(params, offset: 0, index: 1)
@@ -157,14 +173,27 @@ func run(_ a: [String]) throws {
             enc.endEncoding()
             launches += 1
         }
-        cb.commit()
-        if let previous { gpuTime += try finish(previous) }
-        previous = cb
-    } while elapsed() < seconds
+        if let readback {
+            guard let blit = cb.makeBlitCommandEncoder() else { throw Failure("cannot encode test readback") }
+            blit.copy(from: keys, sourceOffset: 0, to: readback, destinationOffset: 0, size: publicKeyBytes)
+            blit.endEncoding()
+            cb.commit()
+            _ = try finish(cb)
+            snapshots.append(hexDigest(Data(bytes: readback.contents(), count: publicKeyBytes)))
+        } else {
+            cb.commit()
+            if let previous { gpuTime += try finish(previous) }
+            previous = cb
+        }
+    } while audit ? launches < (lanes == 1 ? 1 : 2) : elapsed() < seconds
     if let previous { gpuTime += try finish(previous) }
     let wall = elapsed()
     if stage == .both {
         try report(hits, debug, launches, lanes, batch, digest)
+    }
+    if audit {
+        for (i, digest) in snapshots.enumerated() { print("snapshot \(i) \(digest)") }
+        return
     }
     let timing = "device=\(device.name) stage=\(stage.rawValue) slots=\(slots * launches) "
         + "simd=\(curve.threadExecutionWidth)/\(hashing.threadExecutionWidth) "

@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import audit_metal
 import host
 
 
@@ -100,6 +101,22 @@ class ReportTests(unittest.TestCase):
         settings["postfix"] = ""
         self.manifest.write_text(json.dumps(settings))
         self.check_report(self.good)
+
+    def test_audit_detects_omitted_hits_and_incorrect_full_buffer(self):
+        key = bytes.fromhex(self.golden["x25519_public"])
+        digest = hashlib.sha256(key).hexdigest()
+        header = self.header.replace("launches=4 candidates=4", "launches=1 candidates=1")
+        rows = (header + self.debug + "hitcount 1\nhit 0 0 0\nsnapshot 0 " + digest).splitlines()
+
+        def check(report):
+            audit_metal.check_report(report, self.binary.read_bytes(), 1, 1, [key], ["hit 0 0 0"])
+
+        check(rows)
+        for bad in (rows[:-1], rows[:-1] + ["snapshot 0 " + "0" * 64],
+                    rows[:2] + ["hitcount 0", rows[-1]], rows[:3] + rows[4:],
+                    rows[:3] + ["hit 0 0 1", rows[-1]], rows + [rows[-1]]):
+            with self.assertRaises(ValueError):
+                check(bad)
 
     def test_reject_incomplete_excess_and_wrong_records(self):
         for report in ("", self.debug, self.header, self.good[len(self.header):],
