@@ -19,12 +19,12 @@ All new timings below measure verification. They give no estimate of vanity sear
    from private bytes before publication. The [save routine][save] also checks the requested
    pattern before writing. [Readback][readback] checks the file identity, length, permissions and
    bytes. A speed comparison that skips these stages cannot establish end-to-end equivalence.
-2. **Keep the research GPU path separate.** The [prototype notes](../rust-gpu/README.md#security-and-release-implications)
-   describe a plaintext secret file, device inputs containing intermediate coordinates and incomplete
-   handling of device failure and result overflow. The [published timings](../rust-gpu/README.md#measured-candidates-per-second)
-   count dispatched slots and exclude setup, host verification and persistence. Checking reported
-   results alone cannot establish completeness. The alternative key sampling also needs a separate
-   security assessment. This review did not run Metal or qualify any new sampling algorithm.
+2. **Keep the research GPU path separate.** The [original prototype](https://github.com/CyberKiska/lxmf-vanity-address-generator/tree/87dd8c200675fafd16b68855d8ab24178acfe765/research/rust-gpu/metal)
+   used a plaintext secret file and counted dispatched slots without checking every command's
+   final status. The [subsequent Metal audit](../rust-gpu/metal/README.md) replaced those
+   secrets with public fixtures and tested the new command checks. The historical timings exclude
+   setup, host verification and persistence. Checking reported results alone cannot establish
+   completeness. The alternative key sampling still needs a separate security assessment.
 3. **Keep the release compiler and crypto defaults.** The [manifest][manifest] pins
    X25519/Ed25519 Dalek 3.0.0, SHA-2 0.11.3, getrandom 0.4.4 and zeroize 1.9.2. The lock
    resolves curve25519-dalek 5.1.0. Both M1 builds selected the serial curve backend in Cargo's
