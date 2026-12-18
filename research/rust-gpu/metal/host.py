@@ -1,6 +1,8 @@
 """Public test data for the Metal benchmark. Never use a benchmark identity."""
 
+from array import array
 import hashlib
+from itertools import chain
 import json
 from pathlib import Path
 import re
@@ -141,15 +143,20 @@ def encode_fixture(k0, seed, T, prefix, postfix):
     mask, pat = pattern(prefix, postfix)
     params = [T, *mask, *pat, *struct.unpack('>2I', NH[:8]), (NH[8] << 24) | (NH[9] << 16),
               *struct.unpack('>8I', edpub), *niels, *pad_schedule()]
-    # thread t starts at (k0 + 8t)*B; states are limb-major for coalesced loads
-    cols, p, step = [], mul(k0, B), mul(8, B)
+    # Keep only packed words. The device layout groups a limb from all lanes
+    # together. Retaining a row per lane and a Python integer per limb is costly.
+    columns = [array("I") for _ in range(40)]
+    p, step = mul(k0, B), mul(8, B)
     for _ in range(T):
-        cols.append(sum((limbs(c) for c in p), []))
+        for column, word in zip(columns, chain.from_iterable(map(limbs, p)), strict=True):
+            column.append(word)
         p = add(p, step)
-    states = [cols[t][i] for i in range(40) for t in range(T)]
-    if len(params) != 114:
+    if columns[0].itemsize != 4 or len(params) != 114:
         raise ValueError("unexpected Metal parameter layout")
-    return struct.pack("<114I", *params) + struct.pack(f"<{len(states)}I", *states) + PUBLIC_TAG
+    if sys.byteorder != "little":
+        for column in columns:
+            column.byteswap()
+    return b"".join([struct.pack("<114I", *params), *columns, PUBLIC_TAG])
 
 
 def setup(out, manifest, T, prefix, postfix):

@@ -19,6 +19,13 @@ import host
 
 
 class PublicFixtureTests(unittest.TestCase):
+    def test_largest_study_fixture_is_byte_identical(self):
+        # Captured before changing the host's in-memory representation.
+        data = host.encode_fixture(*host.public_fixture(), 32768, "f", "c")
+        self.assertEqual(len(data), 5243344)
+        self.assertEqual(hashlib.sha256(data).hexdigest(),
+                         "2934061eb1466b4a95eeeaafe372df7318cdaf9de5f0b3bda70a04475859eed3")
+
     def test_public_corpus(self):
         corpus = json.loads((host.GOLDEN.parent / "rns-identity-vectors.json").read_bytes())
         self.assertEqual(len(corpus["vectors"]), 131)
