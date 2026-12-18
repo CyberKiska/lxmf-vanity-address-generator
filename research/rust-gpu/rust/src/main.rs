@@ -85,16 +85,19 @@ fn main() {
     let workers: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1);
     let secs: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(5);
     let nh = name_hash();
-    if mode == "vector" { // print k, u, edpub, address for cross-check against Go stdlib
-        let k = clamped_start(); let seed = rand32();
+    if mode == "vector" {
+        // Public RNS golden fixture. The Go checker independently reconstructs
+        // the fixed test input, so only public fields cross the process boundary.
+        let mut k = std::array::from_fn(|i| i as u8);
+        k[31] = 0x5f;
+        let seed = std::array::from_fn(|i| (i + 32) as u8);
         let step = B.mul_by_cofactor();
         let mut p = EdwardsPoint::mul_base_clamped(k);
         for _ in 0..1000 { p += step; }
-        let mut k1000 = k; add_small(&mut k1000, 8000);
         let u = p.to_montgomery().to_bytes();
         let ed = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
         let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-        println!("{} {} {} {}", hex(&k1000), hex(&seed), hex(&u), hex(&address(&nh, &u, &ed)));
+        println!("{} {} {}", hex(&u), hex(&ed), hex(&address(&nh, &u, &ed)));
         return;
     }
     if mode == "split" { // per-candidate cost of the two parts of the walk, single core
