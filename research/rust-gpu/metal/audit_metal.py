@@ -92,34 +92,66 @@ def negative_controls(metal, directory):
     print("Four full-address negative controls passed")
 
 
+def rejected(metal, path, source, batch, mode, error):
+    result = subprocess.run([metal, path, source, mode, str(batch)], stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, timeout=30)
+    require(result.returncode == 1 and not result.stdout and error in result.stderr,
+            f"{source.stem} control did not fail cleanly")
+
+
+def invalid_batches(metal, directory):
+    # Inject faults only in temporary copies of the shader. The host still
+    # receives an approved public fixture and must discard the whole result.
+    path = directory / "control.bin"
+    path.write_bytes(host.encode_fixture(33, "f", "c"))
+    original = (HERE / "walk.metal").read_text()
+    for label, anchor, fault, mode in [
+        ("zero-first", "den[j] = sub(Z, Y);",
+         "if (tid == 0 && j == 0) den[j] = fe{};", "audit"),
+        ("zero-middle", "den[j] = sub(Z, Y);",
+         "if (tid == 16 && j == 4) den[j] = sub(Y, Y);", "audit"),
+        ("zero-last", "den[j] = sub(Z, Y);",
+         "if (tid == 32 && launch == 1 && j == G - 1) den[j] = fe{};", "audit"),
+        ("bad-inverse", "fe inv = invert(acc);",
+         "if (tid == 2 && launch == 1) inv = add(inv, inv);", "audit"),
+        ("zero-scale", "fe zProduct = Z;",
+         "if (tid == 31) zProduct = sub(Z, Z);", "audit"),
+        ("sticky", "den[j] = sub(Z, Y);",
+         "if (tid == 32 && launch == 0 && j == 1) den[j] = fe{};", "0.000001"),
+    ]:
+        require(original.count(anchor) == 1, "batch control injection point changed")
+        source = directory / f"{label}.metal"
+        source.write_text(original.replace(anchor, anchor + "\n        " + fault))
+        rejected(metal, path, source, 8, mode, "invalid or incomplete Metal batch")
+    print("Zero denominators, invalid inverse, zero scale and persistent failure controls passed")
+
+
 def invalid_reports(metal, directory):
     # Independent of the real kernels. Use one thread and write only two in-bounds
     # words. The remaining zero-initialized entries simulate duplicate coordinates.
-    (directory / "public-fixtures.sha256").write_bytes((HERE / "public-fixtures.sha256").read_bytes())
     path = directory / "control.bin"
     path.write_bytes(host.encode_fixture(1, "f", "c"))
-    for label, count, lane, error in [
-        ("overflow", 4097, 0, "hit buffer overflow"),
-        ("duplicate", 2, 0, "invalid or duplicate GPU result"),
-        ("invalid-lane", 1, 1, "invalid or duplicate GPU result"),
+    for label, count, lane, progress, error in [
+        ("overflow", 4097, 0, 1, "hit buffer overflow"),
+        ("duplicate", 2, 0, 1, "invalid or duplicate GPU result"),
+        ("invalid-lane", 1, 1, 1, "invalid or duplicate GPU result"),
+        ("no-progress", 0, 0, 0, "incomplete Metal batch"),
     ]:
         source = directory / f"{label}.metal"
         source.write_text(f"""
             #include <metal_stdlib>
             using namespace metal;
-            kernel void walk(device uint *out [[buffer(5)]], uint t [[thread_position_in_grid]]) {{
+            kernel void walk(device uint *out [[buffer(5)]], device uint *progress [[buffer(6)]]) {{
                 for (uint k = 0; k < 8; ++k) out[k] = 0;
+                progress[0] = {progress};
             }}
             kernel void hash(device uint *out [[buffer(2)]], uint t [[thread_position_in_grid]]) {{
                 out[0] = {count};
                 out[1] = {lane};
             }}
         """)
-        result = subprocess.run([metal, path, source, "audit", "1"], stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, timeout=30)
-        require(result.returncode == 1 and not result.stdout and error in result.stderr,
-                f"{label} control did not fail cleanly")
-    print("Overflow, duplicate and out-of-range device reports rejected with empty stdout")
+        rejected(metal, path, source, 1, "audit", error)
+    print("Overflow, duplicate, out-of-range and missing progress rejected with empty stdout")
 
 
 def grid(metal, cli, directory, lanes, batch):
@@ -161,11 +193,14 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix="metal-public-") as tmp:
             directory = Path(tmp)
+            pins = "public-fixtures.sha256"
+            (directory / pins).write_bytes((HERE / pins).read_bytes())
             corpus(metal, directory)
             negative_controls(metal, directory)
             grid(metal, cli, directory, 33, 8)
             grid(metal, cli, directory, 4, 128)
             invalid_reports(metal, directory)
+            invalid_batches(metal, directory)
     except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
         parser.exit(1, f"Metal fixture audit failed: {error}\n")
 

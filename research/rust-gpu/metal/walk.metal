@@ -111,9 +111,22 @@ inline void compress_pad(thread uint *h, constant uint *kw) {
     STORE
 }
 
+// Compare the complete canonical encoding. Loose limbs can represent zero
+// even when none of the individual limbs is zero.
+inline bool field_equals_small(fe x, uint expected) {
+    uint w[8];
+    tobytes(x, w);
+    uint different = w[0] ^ expected;
+    UNROLL for (int i = 1; i < 8; i++) different |= w[i];
+    return different == 0;
+}
+
+constant uint invalidBatch = 0xffffffffu;
+
 kernel void walk(device uint *st [[buffer(0)]], constant Params &p [[buffer(1)]],
                  device atomic_uint *hits [[buffer(2)]], device uint *dbg [[buffer(3)]],
-                 constant uint &launch [[buffer(4)]], device uint *ub [[buffer(5)]], uint tid [[thread_position_in_grid]]) {
+                 constant uint &launch [[buffer(4)]], device uint *ub [[buffer(5)]],
+                 device uint *progress [[buffer(6)]], uint tid [[thread_position_in_grid]]) {
     uint T = p.T;
     if (tid >= T) return;
     fe X, Y, Z, Tt, qyx, qymx, qxy2d;
@@ -123,18 +136,26 @@ kernel void walk(device uint *st [[buffer(0)]], constant Params &p [[buffer(1)]]
         qyx.v[i] = p.qyx[i]; qymx.v[i] = p.qymx[i]; qxy2d.v[i] = p.qxy2d[i];
     }
     fe num[G], den[G], pre[G];
+    fe zProduct = Z;
     fe acc; for (int i = 0; i < 10; i++) acc.v[i] = i == 0;
     for (int j = 0; j < G; j++) {
         num[j] = add(Z, Y); den[j] = sub(Z, Y); pre[j] = acc; acc = mul(acc, den[j]);
         fe a = mul(sub(Y, X), qymx), b = mul(add(Y, X), qyx), c = mul(Tt, qxy2d), d = add(Z, Z);
         fe e = sub(b, a), f = sub(d, c), g = add(d, c), h = add(b, a);
         X = mul(e, f); Y = mul(g, h); Z = mul(f, g); Tt = mul(e, h);
+        zProduct = mul(zProduct, Z);
     }
     UNROLL for (int i = 0; i < 10; i++) {
         st[i * T + tid] = X.v[i]; st[(10 + i) * T + tid] = Y.v[i];
         st[(20 + i) * T + tid] = Z.v[i]; st[(30 + i) * T + tid] = Tt.v[i];
     }
     fe inv = invert(acc);
+    // One writer per lane. Reject an earlier failure, a missing dispatch, a
+    // zero projective scale (including the next state), or an invalid inverse.
+    // Still initialize every output word. No invalid lane can be reported.
+    bool valid = progress[tid] == launch && !field_equals_small(zProduct, 0u)
+                 && field_equals_small(mul(acc, inv), 1u);
+    progress[tid] = valid ? launch + 1u : invalidBatch;
     for (int j = G - 1; j >= 0; j--) {
         fe u = mul(num[j], mul(inv, pre[j]));
         inv = mul(inv, den[j]);
@@ -146,8 +167,10 @@ kernel void walk(device uint *st [[buffer(0)]], constant Params &p [[buffer(1)]]
 }
 
 kernel void hash(constant Params &p [[buffer(1)]], device atomic_uint *hits [[buffer(2)]],
-                 constant uint &launch [[buffer(4)]], device const uint *ub [[buffer(5)]], uint gid [[thread_position_in_grid]]) {
+                 constant uint &launch [[buffer(4)]], device const uint *ub [[buffer(5)]],
+                 device const uint *progress [[buffer(6)]], uint gid [[thread_position_in_grid]]) {
     uint T = p.T, tid = gid % T, j = gid / T;
+    if (progress[tid] == invalidBatch) return;
     uint w[16], h[8];
     UNROLL for (int i = 0; i < 8; i++) { uint x = ub[(j * 8 + i) * T + tid]; w[i] = (x >> 24) | ((x >> 8) & 0xff00) | ((x << 8) & 0xff0000) | (x << 24); w[8 + i] = p.ed[i]; h[i] = IV[i]; }
     compress(h, w);

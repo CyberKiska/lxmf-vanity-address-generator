@@ -86,6 +86,13 @@ func finish(_ buffer: MTLCommandBuffer) throws -> Double {
     return buffer.gpuEndTime - buffer.gpuStartTime
 }
 
+func checkProgress(_ progress: MTLBuffer, lanes: Int, launches: Int) throws {
+    let counts = progress.contents().bindMemory(to: UInt32.self, capacity: lanes)
+    guard launches < Int(UInt32.max), (0..<lanes).allSatisfy({ counts[$0] == UInt32(launches) }) else {
+        throw Failure("invalid or incomplete Metal batch, discarding the run")
+    }
+}
+
 func report(_ hits: MTLBuffer, _ debug: MTLBuffer, _ launches: Int, _ lanes: Int,
             _ batch: Int, _ digest: String) throws {
     let h = hits.contents().bindMemory(to: UInt32.self, capacity: 1 + 3 * hitLimit)
@@ -145,6 +152,7 @@ func run(_ a: [String]) throws {
           let states = device.makeBuffer(length: stateBytes, options: .storageModeShared),
           let hits = device.makeBuffer(length: 4 * (1 + 3 * hitLimit), options: .storageModeShared),
           let debug = device.makeBuffer(length: 4 * 32, options: .storageModeShared),
+          let progress = device.makeBuffer(length: 4 * lanes, options: .storageModeShared),
           let keys = device.makeBuffer(length: publicKeyBytes, options: .storageModePrivate),
           let queue = device.makeCommandQueue() else { throw Failure("Metal allocation failed") }
     // Copy the two checked ranges once. The trailing public format tag stays on the CPU.
@@ -154,6 +162,7 @@ func run(_ a: [String]) throws {
                    from: parameterBytes..<(parameterBytes + stateBytes))
     memset(hits.contents(), 0, hits.length)
     memset(debug.contents(), 0, debug.length)
+    memset(progress.contents(), 0, progress.length)
     // Only fixed public tests copy the private-storage buffer back. Preserve the
     // same buffer bindings and pipeline as the benchmark, including the barrier.
     var readback: MTLBuffer?
@@ -197,6 +206,7 @@ func run(_ a: [String]) throws {
             var launch = UInt32(launches)
             enc.setBytes(&launch, length: 4, index: 4)
             enc.setBuffer(keys, offset: 0, index: 5)
+            enc.setBuffer(progress, offset: 0, index: 6)
             if stage != .hash {
                 enc.setComputePipelineState(curve)
                 enc.dispatchThreads(MTLSize(width: lanes, height: 1, depth: 1),
@@ -217,6 +227,7 @@ func run(_ a: [String]) throws {
             blit.endEncoding()
             cb.commit()
             _ = try finish(cb)
+            try checkProgress(progress, lanes: lanes, launches: launches)
             snapshots.append(hexDigest(Data(bytes: readback.contents(), count: publicKeyBytes)))
         } else {
             cb.commit()
@@ -226,6 +237,8 @@ func run(_ a: [String]) throws {
     } while audit ? launches < (lanes == 1 ? 1 : 2) : elapsed() < seconds
     if let previous { gpuTime += try finish(previous) }
     let wall = elapsed()
+    // Read shared progress only after all writers have completed.
+    if !audit && stage != .hash { try checkProgress(progress, lanes: lanes, launches: launches) }
     if stage == .both {
         try report(hits, debug, launches, lanes, batch, digest)
     }
