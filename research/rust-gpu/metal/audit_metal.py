@@ -64,16 +64,11 @@ def dispatch(metal, directory, fixture, lanes, batch, keys, matches):
 
 
 def corpus(metal, directory):
-    data = (host.GOLDEN.parent / "rns-identity-vectors.json").read_bytes().replace(b"\r\n", b"\n")
-    require(hashlib.sha256(data).hexdigest() ==
-            "b9b43ddb8cee387c97d1dc41e0aae7b1eb12a2dfbcfac1374975b30fa370f46f", "corpus changed")
-    vectors = json.loads(data)["vectors"]
+    vectors = host.pinned(host.CORPUS, host.CORPUS_SHA256)["vectors"]
     require(len(vectors) == 131, "expected 131 vectors")
     for index, v in enumerate(vectors):
-        private = bytes.fromhex(v["private"])
-        scalar = int.from_bytes(private[:32], "little")
         # One lane, one step, one launch. This includes the largest clamped input.
-        fixture = host.encode_fixture(scalar, private[32:], 1, v["address"], "")
+        fixture = host.encode_fixture(1, v["address"], "", vector=index)
         require(fixture[4:20] == b"\xff" * 16, "full-address mask required")
         require(struct.pack(">4I", *struct.unpack_from("<4I", fixture, 20)).hex() == v["address"],
                 "address layout mismatch")
@@ -85,8 +80,8 @@ def corpus(metal, directory):
 
 
 def negative_controls(metal, directory):
-    golden = json.loads(host.GOLDEN.read_bytes())
-    fixture = bytearray(host.encode_fixture(*host.public_fixture(), 1, golden["lxmf_address"], ""))
+    golden = host.pinned(host.GOLDEN, host.GOLDEN_SHA256)
+    fixture = bytearray(host.encode_fixture(1, golden["lxmf_address"], ""))
     key = bytes.fromhex(golden["x25519_public"])
     for word in range(4):
         # Change one expected bit in each 32-bit address word, keeping the all-ones mask.
@@ -100,8 +95,9 @@ def negative_controls(metal, directory):
 def invalid_reports(metal, directory):
     # Independent of the real kernels. Use one thread and write only two in-bounds
     # words. The remaining zero-initialized entries simulate duplicate coordinates.
+    (directory / "public-fixtures.sha256").write_bytes((HERE / "public-fixtures.sha256").read_bytes())
     path = directory / "control.bin"
-    path.write_bytes(host.encode_fixture(*host.public_fixture(), 1, "f", "c"))
+    path.write_bytes(host.encode_fixture(1, "f", "c"))
     for label, count, lane, error in [
         ("overflow", 4097, 0, "hit buffer overflow"),
         ("duplicate", 2, 0, "invalid or duplicate GPU result"),
@@ -128,7 +124,7 @@ def invalid_reports(metal, directory):
 
 def grid(metal, cli, directory, lanes, batch):
     start, seed = host.public_fixture()
-    golden = json.loads(host.GOLDEN.read_bytes())
+    golden = host.pinned(host.GOLDEN, host.GOLDEN_SHA256)
 
     def inspect(index):
         # Only these two small public grids use the CLI. A file belongs to one invocation.
@@ -151,7 +147,7 @@ def grid(metal, cli, directory, lanes, batch):
             row, lane = divmod(index, lanes)
             launch, step = divmod(row, batch)
             matches.append(f"hit {lane} {launch} {step}")
-    fixture = host.encode_fixture(start, seed, lanes, "F", "c")
+    fixture = host.encode_fixture(lanes, "F", "c")
     dispatch(metal, directory, fixture, lanes, batch, [x for x, _ in rows], matches)
     print(f"{lanes} lanes x {batch} steps x 2 launches: {count} keys, {len(matches)} exact results")
 

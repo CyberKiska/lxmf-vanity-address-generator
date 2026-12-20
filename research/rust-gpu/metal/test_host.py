@@ -19,9 +19,26 @@ import host
 
 
 class PublicFixtureTests(unittest.TestCase):
+    def test_catalog_is_reproducible(self):
+        pins = host.fixture_pins()
+        self.assertEqual(pins, (audit_metal.HERE / "public-fixtures.sha256").read_bytes())
+        self.assertIn(hashlib.sha256(pins).hexdigest(), (audit_metal.HERE / "host.swift").read_text())
+
+    def test_only_published_inputs(self):
+        with self.assertRaises(TypeError):
+            host.encode_fixture(*host.public_fixture(), 1, "f", "c")
+        for lanes, index in [(3, None), (4, 0), (1, -1), (1, 131), (1, 0), (True, None)]:
+            with self.assertRaises(ValueError):
+                host.encode_fixture(lanes, "f", "c", vector=index)
+        with patch.object(host, "CORPUS_SHA256", "0" * 64), self.assertRaises(ValueError):
+            host.encode_fixture(1, "f", "c", vector=0)
+        for x in [0, host.P, -host.P]:
+            with self.assertRaises(ValueError):
+                host.inv(x)
+
     def test_largest_study_fixture_is_byte_identical(self):
         # Captured before changing the host's in-memory representation.
-        data = host.encode_fixture(*host.public_fixture(), 32768, "f", "c")
+        data = host.encode_fixture(32768, "f", "c")
         self.assertEqual(len(data), 5243344)
         self.assertEqual(hashlib.sha256(data).hexdigest(),
                          "2934061eb1466b4a95eeeaafe372df7318cdaf9de5f0b3bda70a04475859eed3")
@@ -109,6 +126,17 @@ class ReportTests(unittest.TestCase):
         self.manifest.write_text(json.dumps(settings))
         self.check_report(self.good)
 
+    def test_ambiguous_and_nonregular_manifest(self):
+        original = self.manifest.read_text()
+        self.manifest.write_text('{"threads":2,' + original[1:])
+        self.check_report(self.good)
+        self.manifest.unlink()
+        self.manifest.symlink_to(self.binary)
+        self.check_report(self.good)
+        self.manifest.unlink()
+        os.mkfifo(self.manifest)
+        self.check_report(self.good)
+
     def test_audit_detects_omitted_hits_and_incorrect_full_buffer(self):
         key = bytes.fromhex(self.golden["x25519_public"])
         digest = hashlib.sha256(key).hexdigest()
@@ -162,7 +190,7 @@ class SwiftInputTests(unittest.TestCase):
     def test_layout(self):
         with tempfile.TemporaryDirectory() as directory:
             file = Path(directory) / "fixture"
-            sample = host.encode_fixture(*host.public_fixture(), 1, "f", "")
+            sample = host.encode_fixture(1, "f", "")
             for broken, reason in [
                 (b"", b"public fixture"), (sample[:-len(host.PUBLIC_TAG)], b"public fixture"),
                 (sample[:-1], b"public fixture"), (sample[:-9] + host.PUBLIC_TAG, b"length"),
@@ -171,6 +199,23 @@ class SwiftInputTests(unittest.TestCase):
             ]:
                 file.write_bytes(broken)
                 self.reject(file, "shader", "1", "8", reason=reason)
+
+    def test_pins_apply_before_device_access(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory) / "fixture"
+            shader = audit_metal.HERE / "walk.metal"
+            sample = host.encode_fixture(4, "f", "c")
+            for offset in (36, 48, 80, 200, 456, len(sample) - len(host.PUBLIC_TAG) - 1, 4, 20):
+                broken = bytearray(sample)
+                broken[offset] ^= 1
+                file.write_bytes(broken)
+                self.reject(file, shader, "1", "8", reason=b"unapproved" if offset >= 36 else b"comparison")
+            file.write_bytes(sample)
+            (file.parent / "public-fixtures.sha256").write_text("golden 0000\n")
+            self.reject(file, file.parent / "shader", "1", "8", reason=b"invalid fixture catalog")
+            v = host.pinned(host.CORPUS, host.CORPUS_SHA256)["vectors"][-1]
+            file.write_bytes(host.encode_fixture(1, v["address"], "", vector=130))
+            self.reject(file, shader, "1", "1", reason=b"unapproved")
 
 
 if __name__ == "__main__":

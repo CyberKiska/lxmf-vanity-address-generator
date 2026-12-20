@@ -4,16 +4,20 @@ from array import array
 import hashlib
 from itertools import chain
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import struct
 import sys
 
 
 GOLDEN = Path(__file__).resolve().parents[3] / "testdata/rns-1.4.2-golden.json"
 GOLDEN_SHA256 = "660737db20058733d6d847e4005e59115cc455b7168ce4071e1408cf6001d204"
+CORPUS = GOLDEN.with_name("rns-identity-vectors.json")
+CORPUS_SHA256 = "b9b43ddb8cee387c97d1dc41e0aae7b1eb12a2dfbcfac1374975b30fa370f46f"
 # Largest geometry covered by the original M1 study.
-MAX_THREADS = 32768
+PUBLIC_LANES = sorted({1 << n for n in range(16)} | {31, 33})
 MAX_BATCH = 128
 MAX_HITS = 4096
 PUBLIC_TAG = b"LXMFPUB1"
@@ -32,7 +36,10 @@ K = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x9
      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]
 
 
-def inv(x): return pow(x, P - 2, P)
+def inv(x):
+    if x % P == 0:
+        raise ValueError("non-invertible field element")
+    return pow(x, P - 2, P)
 
 
 def recover_x(y, sign):
@@ -119,11 +126,27 @@ def pad_schedule():
     return [(k + x) & 0xffffffff for k, x in zip(K, w)]
 
 
-def public_fixture():
-    data = GOLDEN.read_bytes().replace(b"\r\n", b"\n")
-    if hashlib.sha256(data).hexdigest() != GOLDEN_SHA256:
+def bounded_file(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
+            raise ValueError("expected a bounded regular file")
+        data = f.read(info.st_size + 1)
+        if len(data) != info.st_size:
+            raise ValueError("file changed size")
+        return data
+
+
+def pinned(path, digest):
+    data = bounded_file(path, 1024 * 1024).replace(b"\r\n", b"\n")
+    if hashlib.sha256(data).hexdigest() != digest:
         raise ValueError("unexpected public fixture")
-    golden = json.loads(data)
+    return json.loads(data)
+
+
+def public_fixture():
+    golden = pinned(GOLDEN, GOLDEN_SHA256)
     scalar = int.from_bytes(bytes.fromhex(golden["x25519_private"]), "little")
     seed = bytes.fromhex(golden["ed25519_seed"])
     if address(x25519_pub(scalar), ed25519_pub(seed)).hex() != golden["lxmf_address"]:
@@ -131,9 +154,22 @@ def public_fixture():
     return scalar, seed
 
 
-def encode_fixture(k0, seed, T, prefix, postfix):
-    """Serialize public test vectors only. Python arithmetic here is variable time."""
-    if not 1 <= T <= MAX_THREADS or len(seed) != 32 or k0 != clamp(k0):
+def encode_fixture(T, prefix, postfix, *, vector=None):
+    """Accept an index into pinned test data, never a caller's key or seed."""
+    if type(T) is not int or T not in PUBLIC_LANES:
+        raise ValueError("unapproved fixture geometry")
+    if vector is None:
+        k0, seed = public_fixture()
+    else:
+        vectors = pinned(CORPUS, CORPUS_SHA256)["vectors"]
+        if type(vector) is not int or not 0 <= vector < len(vectors) or T != 1:
+            raise ValueError("invalid corpus index or geometry")
+        item = vectors[vector]
+        if prefix != item["address"] or postfix:
+            raise ValueError("expected a fixed full-address comparison")
+        private = bytes.fromhex(item["private"])
+        k0, seed = int.from_bytes(private[:32], "little"), private[32:]
+    if len(seed) != 32 or k0 != clamp(k0):
         raise ValueError("invalid fixture")
     edpub = ed25519_pub(seed)
     q = mul(8 * T, B)  # per-thread step Q' = T*[8]B, affine Niels form
@@ -159,10 +195,23 @@ def encode_fixture(k0, seed, T, prefix, postfix):
     return b"".join([struct.pack("<114I", *params), *columns, PUBLIC_TAG])
 
 
+def fixture_pins():
+    """Reproduce the host allowlist from the two pinned source files."""
+    rows = []
+    for lanes in PUBLIC_LANES:
+        data = encode_fixture(lanes, "f", "c")
+        # Only the public comparison mask and value vary in timed runs.
+        rows.append("golden " + hashlib.sha256(data[:4] + data[36:]).hexdigest())
+    for i, v in enumerate(pinned(CORPUS, CORPUS_SHA256)["vectors"]):
+        data = encode_fixture(1, v["address"], "", vector=i)
+        rows.append("audit " + hashlib.sha256(data).hexdigest())
+    return ("\n".join(rows) + "\n").encode("ascii")
+
+
 def setup(out, manifest, T, prefix, postfix):
     # Both paths must be new. The old second file stored a scalar and seed.
     # Keep the argument position, but write only public experiment settings.
-    binary = encode_fixture(*public_fixture(), T, prefix, postfix)
+    binary = encode_fixture(T, prefix, postfix)
     settings = {"fixture": GOLDEN_SHA256, "threads": T, "prefix": prefix, "postfix": postfix}
     with open(out, "xb") as data, open(manifest, "x", encoding="ascii") as description:
         data.write(binary)
@@ -171,15 +220,18 @@ def setup(out, manifest, T, prefix, postfix):
     print(f"public RNS fixture, params=114 words, T={T}")
 
 
+def unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate manifest fields")
+    return result
+
+
 def settings_from(manifest):
-    with open(manifest, "rb") as f:
-        data = f.read(513)
-    if len(data) > 512:
-        raise ValueError("invalid manifest")
-    settings = json.loads(data)
+    settings = json.loads(bounded_file(manifest, 512), object_pairs_hook=unique_fields)
     if (type(settings) is not dict or set(settings) != {"fixture", "threads", "prefix", "postfix"}
             or settings["fixture"] != GOLDEN_SHA256 or type(settings["threads"]) is not int
-            or not 1 <= settings["threads"] <= MAX_THREADS
+            or settings["threads"] not in PUBLIC_LANES
             or not all(isinstance(settings[k], str) for k in ("prefix", "postfix"))):
         raise ValueError("expected a public fixture manifest")
     prefix, postfix = settings["prefix"], settings["postfix"]
@@ -206,7 +258,7 @@ def verify(manifest, G):
             or not 0 < count < 2**32):
         raise ValueError("inconsistent report dimensions")
     k0, seed = public_fixture()
-    expected = hashlib.sha256(encode_fixture(k0, seed, T, prefix, postfix)).hexdigest()
+    expected = hashlib.sha256(encode_fixture(T, prefix, postfix)).hexdigest()
     if fields[4] != expected:
         raise ValueError("wrong setup")
     for t in range(min(T, 4)):

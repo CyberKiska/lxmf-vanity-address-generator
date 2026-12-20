@@ -8,6 +8,7 @@ private let stateBytesPerLane = 40 * 4
 private let hitLimit = 4096
 private let maxLanes = 32768
 private let publicTag = Data("LXMFPUB1".utf8)
+private let pinsDigest = "a36b7da3bbe002480b7cb0080baf6fae95a8410d0deebc5053aebbaf763c27f8"
 
 struct Failure: Error {
     let message: String
@@ -16,17 +17,25 @@ struct Failure: Error {
 
 enum Stage: String { case both, ec, hash }
 
-func readSetup(_ path: String) throws -> (Data, Int) {
+func boundedFile(_ path: String, limit: Int) throws -> Data {
     let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
     guard fd >= 0 else { throw Failure("cannot open setup") }
     let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     defer { try? file.close() }
     var info = stat()
-    let maxSize = parameterBytes + maxLanes * stateBytesPerLane + publicTag.count
     guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-          info.st_size > parameterBytes, info.st_size <= maxSize,
+          info.st_size > 0, info.st_size <= limit,
           let data = try file.read(upToCount: Int(info.st_size) + 1),
-          data.count == info.st_size, data.suffix(publicTag.count) == publicTag else {
+          data.count == info.st_size else {
+        throw Failure("expected a bounded public fixture file")
+    }
+    return data
+}
+
+func readSetup(_ path: String) throws -> (Data, Int) {
+    let maxSize = parameterBytes + maxLanes * stateBytesPerLane + publicTag.count
+    let data = try boundedFile(path, limit: maxSize)
+    guard data.count > parameterBytes, data.suffix(publicTag.count) == publicTag else {
         throw Failure("expected a bounded public fixture from host.py setup")
     }
     let lanes = data.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self))) }
@@ -39,6 +48,34 @@ func readSetup(_ path: String) throws -> (Data, Int) {
 
 func hexDigest(_ data: Data) -> String {
     SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
+// The file tag is a layout marker only. Pin every uploaded key, point, step
+// and constant independently of the setup writer, before touching the device.
+func checkPublicSetup(_ data: Data, shader: String, singleVector: Bool) throws {
+    let path = URL(fileURLWithPath: shader).deletingLastPathComponent()
+        .appendingPathComponent("public-fixtures.sha256").path
+    let catalog = try boundedFile(path, limit: 16384)
+    guard hexDigest(catalog) == pinsDigest else { throw Failure("invalid fixture catalog") }
+    let pins = String(decoding: catalog, as: UTF8.self).split(separator: "\n")
+    if singleVector && pins.contains(Substring("audit " + hexDigest(data))) { return }
+    // Only the golden fixture may use a variable public prefix and suffix.
+    // Each hex digit is either fully specified or completely masked out.
+    let material = data.prefix(4) + data.dropFirst(36)
+    guard pins.contains(Substring("golden " + hexDigest(material))) else {
+        throw Failure("unapproved public fixture")
+    }
+    var mask = ""
+    for offset in stride(from: 4, to: 20, by: 4) {
+        for i in (offset..<(offset + 4)).reversed() {
+            let byte = data[i]
+            guard data[i + 16] & ~byte == 0 else { throw Failure("invalid public comparison") }
+            mask += String(format: "%02x", byte)
+        }
+    }
+    guard mask.contains("f"), mask.range(of: "^f*0*f*$", options: .regularExpression) != nil else {
+        throw Failure("invalid public comparison")
+    }
 }
 
 func finish(_ buffer: MTLCommandBuffer) throws -> Double {
@@ -85,6 +122,7 @@ func run(_ a: [String]) throws {
         default: throw Failure("unknown audit fixture geometry")
         }
     }
+    try checkPublicSetup(data, shader: a[2], singleVector: audit && lanes == 1)
     let digest = hexDigest(data)
     // With the checked dimensions, all shader word indices fit in UInt32.
     let slots = lanes * batch
