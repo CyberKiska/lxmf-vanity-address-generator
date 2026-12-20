@@ -9,8 +9,9 @@ Exit status: 0 when every selected case passes, 1 when any fails, 2 on a usage e
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from itertools import groupby, islice
 import json
-import os
 from pathlib import Path
 import sys
 
@@ -19,6 +20,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from conformance import harness  # noqa: E402
 from conformance.cases import load_cases  # noqa: E402
+
+CORPUS_WORKERS = 4
 
 
 def parse_args(argv):
@@ -64,6 +67,24 @@ def describe(result):
     return "\n".join(lines)
 
 
+def _corpus_inspection(case):
+    return (case.id.startswith("protocol.corpus.") and case.args[:1] == ("--inspect",)
+            and not (case.interact or case.hold_stderr or case.stdout_closed))
+
+
+def _ordered_results(cases, run_case):
+    """Overlap only independent public vector inspections, in their own temporary directories."""
+    for parallel, group in groupby(cases, _corpus_inspection):
+        if not parallel:
+            yield from map(run_case, group)
+            continue
+        # map preserves input order but queues its entire input. Bound the queue, then
+        # join all workers before moving on to serial cases such as signal tests.
+        with ThreadPoolExecutor(max_workers=CORPUS_WORKERS) as pool:
+            while batch := tuple(islice(group, 8 * CORPUS_WORKERS)):
+                yield from pool.map(run_case, batch)
+
+
 def main(argv=None, cases=None):
     args = parse_args(argv)
     cases = load_cases() if cases is None else cases
@@ -91,10 +112,13 @@ def main(argv=None, cases=None):
         pass
     mode = "differential" if reference else "single"
     print(f"mode: {mode}; binary: {target.label}" + (f"; reference: {reference.label}" if reference else ""))
+
+    def run_case(case):
+        return harness.run_case(case, target, reference, default_timeout=args.timeout,
+                                keep_failed=args.keep_failed)
+
     results = []
-    for case in selected:
-        result = harness.run_case(case, target, reference, default_timeout=args.timeout,
-                                  keep_failed=args.keep_failed)
+    for result in _ordered_results(selected, run_case):
         results.append(result)
         print(describe(result), flush=True)
     counts = {s: sum(r.status == s for r in results) for s in ("PASS", "FAIL", "SKIP", "DEVIATION")}
