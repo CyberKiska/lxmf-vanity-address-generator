@@ -97,6 +97,35 @@ def negative_controls(metal, directory):
     print("Four full-address negative controls passed")
 
 
+def invalid_reports(metal, directory):
+    # Independent of the real kernels. Use one thread and write only two in-bounds
+    # words. The remaining zero-initialized entries simulate duplicate coordinates.
+    path = directory / "control.bin"
+    path.write_bytes(host.encode_fixture(*host.public_fixture(), 1, "f", "c"))
+    for label, count, lane, error in [
+        ("overflow", 4097, 0, "hit buffer overflow"),
+        ("duplicate", 2, 0, "invalid or duplicate GPU result"),
+        ("invalid-lane", 1, 1, "invalid or duplicate GPU result"),
+    ]:
+        source = directory / f"{label}.metal"
+        source.write_text(f"""
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void walk(device uint *out [[buffer(5)]], uint t [[thread_position_in_grid]]) {{
+                for (uint k = 0; k < 8; ++k) out[k] = 0;
+            }}
+            kernel void hash(device uint *out [[buffer(2)]], uint t [[thread_position_in_grid]]) {{
+                out[0] = {count};
+                out[1] = {lane};
+            }}
+        """)
+        result = subprocess.run([metal, path, source, "audit", "1"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=30)
+        require(result.returncode == 1 and not result.stdout and error in result.stderr,
+                f"{label} control did not fail cleanly")
+    print("Overflow, duplicate and out-of-range device reports rejected with empty stdout")
+
+
 def grid(metal, cli, directory, lanes, batch):
     start, seed = host.public_fixture()
     golden = json.loads(host.GOLDEN.read_bytes())
@@ -140,6 +169,7 @@ def main():
             negative_controls(metal, directory)
             grid(metal, cli, directory, 33, 8)
             grid(metal, cli, directory, 4, 128)
+            invalid_reports(metal, directory)
     except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
         parser.exit(1, f"Metal fixture audit failed: {error}\n")
 

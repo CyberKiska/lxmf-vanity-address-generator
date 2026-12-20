@@ -6,7 +6,7 @@ published key pair, shares signing authority across a run, and lacks a reviewed 
 lifecycle and a reliable way to detect every omitted result on arbitrary workloads.
 Anyone can reconstruct the fixture keys. Never import them as an identity.
 
-The tests used a clean archive of `cf51ec1` on Apple M1, macOS 27.2.1 arm64,
+The conformance tests used a clean archive of `cf51ec1` on Apple M1, macOS 27.2.1 arm64,
 Swift 6.4.2, Python 3.12.16 and Go 1.27.5. The [shader](walk.metal) itself is unchanged.
 Its SHA-256 in that archive was
 `330b97fbc867c478f40fb0f76db4a3e67875c8554713ce033d6ff25e550b9259`.
@@ -20,6 +20,7 @@ Its SHA-256 in that archive was
 | 33 lanes × 8 steps × 2 launches | All 528 public keys matched Go. The host returned exactly the three expected records. This geometry crosses the observed 32-thread SIMD width. |
 | 4 lanes × 128 steps × 2 launches | All 1,024 public keys matched Go. All four expected records appeared once. |
 | Ordinary timed path | One short 32-lane run completed eight launches and 2,048 slots. The verifier checked four debug keys and all four reported records. The duration determines launch count, so this check covers reported records only. |
+| Additional synthetic report checks | Single-thread test shaders simulated overflow, duplicate records and an out-of-range lane. The same Swift host rejected each with exit 1 and empty stdout. These tests exercise the host's error handling independently of the real kernels. |
 | [Rust vector](../rust/tests/vector.rs) and [Go checker](../gocheck/main.go) | The public keys and address agreed. Go rejected one change to each field and the old four-argument form. |
 
 Both Swift `-O` and `-Onone` builds passed the native audit. The latter ran with
