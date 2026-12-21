@@ -2,6 +2,18 @@
 
 All notable user-visible changes are recorded here.
 
+## v2.0.2
+
+### Fixed
+
+- `verify.py` reports a metadata verdict only when it checked the sidecar. A missing sidecar or `--no-metadata` no longer produces a passing metadata line.
+- The verifier omits provider exception messages and import names that may contain private input. Missing verification dependencies return exit code 2. Other provider failures return 1.
+
+### Changed
+
+- The Rust CLI formats numbers directly into the public JSON buffer and reserves space for the public key fields. The JSON format and identity file format are unchanged.
+- The conformance runner checks public identity vectors with up to four workers and preserves case order in its reports. Interactive tests still run serially.
+
 ## v2.0.1
 
 ### Changed
