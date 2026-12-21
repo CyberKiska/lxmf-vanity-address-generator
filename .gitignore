@@ -15,7 +15,7 @@ identity.*
 !rust/core/src/identity.rs
 test_identity*
 
-# Go build artifacts
+# Test, profile and trace output
 *.test
 *.out
 *.prof

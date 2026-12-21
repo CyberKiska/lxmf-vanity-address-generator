@@ -30,14 +30,14 @@ class StatsTest(unittest.TestCase):
         self.assertEqual(bc.goal(1.19), "GOAL-NOT-MET")
 
     def test_summarize_labels_constructed_runs(self):
-        pairs = lambda ratio: [{"go": {"rate": 100.0, "wall_rate": 100.0},
-                                "rust": {"rate": 100.0 * ratio, "wall_rate": 100.0 * ratio}}] * 5
+        pairs = lambda ratio: [{"baseline": {"rate": 100.0, "wall_rate": 100.0},
+                                "candidate": {"rate": 100.0 * ratio, "wall_rate": 100.0 * ratio}}] * 5
         self.assertEqual(bc.summarize(pairs(0.8))["rate"]["label"], "LOSS-INVESTIGATE")
         self.assertEqual(bc.summarize(pairs(1.3))["rate"]["goal"], "GOAL-MET")
 
     def test_order_alternates(self):
-        self.assertEqual([bc.order(i)[0] for i in range(4)], ["go", "rust", "go", "rust"])
-        self.assertEqual(bc.order(1), ("rust", "go"))
+        self.assertEqual([bc.order(i)[0] for i in range(4)], ["baseline", "candidate"] * 2)
+        self.assertEqual(bc.order(1), ("candidate", "baseline"))
 
 
 class MeasurementTest(unittest.TestCase):
@@ -69,24 +69,24 @@ class MeasurementTest(unittest.TestCase):
             elapsed = 2000 / rate
             return 4, dict(status="limited", attempts=2000, elapsed_seconds=elapsed), elapsed
 
-        for first, second in (bc.LEGACY, bc.BUILDS):
-            with (tempfile.TemporaryDirectory() as tmp, patch.object(bc, "run_once", run),
-                  patch.object(bc, "sh", return_value="v2"), patch("sys.stdout", io.StringIO()) as table,
-                  patch("sys.stderr", io.StringIO())):
-                out = pathlib.Path(tmp) / "data.json"
-                bc.main(["--" + first, __file__, "--" + second, bc.__file__, "--out", str(out),
-                         "--seconds", "0.5", "--workers", "1", "16", "--pause", "0", "--pairs", "2",
-                         "--max-pairs", "2"])
-                data = json.loads(out.read_text())
-            self.assertIn(first.title() + " median", table.getvalue())
-            self.assertIn(second.title() + " median", table.getvalue())
-            env = data["environment"]
-            self.assertEqual(env[first + "_version"], "v2")
-            self.assertNotEqual(env[first + "_sha256"], env[second + "_sha256"])
-            self.assertEqual({c["workers"] for c in data["cells"]}, {1, 16})
-            for cell in data["cells"]:
-                self.assertEqual([list(pair) for pair in cell["runs"]], [[first, second], [second, first]])
-                self.assertEqual(cell["summary"]["rate"]["ratio_median"], 2)
+        first, second = bc.BUILDS
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(bc, "run_once", run),
+              patch.object(bc, "sh", return_value="v2"), patch("sys.stdout", io.StringIO()) as table,
+              patch("sys.stderr", io.StringIO())):
+            out = pathlib.Path(tmp) / "data.json"
+            bc.main(["--" + first, __file__, "--" + second, bc.__file__, "--out", str(out),
+                     "--seconds", "0.5", "--workers", "1", "16", "--pause", "0", "--pairs", "2",
+                     "--max-pairs", "2"])
+            data = json.loads(out.read_text())
+        self.assertIn(first.title() + " median", table.getvalue())
+        self.assertIn(second.title() + " median", table.getvalue())
+        env = data["environment"]
+        self.assertEqual(env[first + "_version"], "v2")
+        self.assertNotEqual(env[first + "_sha256"], env[second + "_sha256"])
+        self.assertEqual({c["workers"] for c in data["cells"]}, {1, 16})
+        for cell in data["cells"]:
+            self.assertEqual([list(pair) for pair in cell["runs"]], [[first, second], [second, first]])
+            self.assertEqual(cell["summary"]["rate"]["ratio_median"], 2)
 
 
 if __name__ == "__main__":

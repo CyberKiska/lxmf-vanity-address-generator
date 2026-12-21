@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Paired, interleaved benchmark of two builds (or Go vs Rust). Ratios are second over first."""
+"""Paired, interleaved benchmark of two builds. Ratios are candidate over baseline."""
 
 import argparse
 import hashlib
@@ -14,7 +14,6 @@ import subprocess
 import sys
 import time
 
-LEGACY = ("go", "rust")
 BUILDS = ("baseline", "candidate")
 MODES = ("segmented", "independent")
 PREFIX = "ffffffffffffffff"
@@ -45,13 +44,13 @@ def goal(low):
     return "GOAL-MET" if low >= GOAL else "GOAL-NOT-MET"
 
 
-def order(i, names=LEGACY):
+def order(i):
     """Reverse execution order on odd pairs without changing the ratio."""
-    return names if i % 2 == 0 else names[::-1]
+    return BUILDS if i % 2 == 0 else BUILDS[::-1]
 
 
-def summarize(runs, names=LEGACY):
-    first, second = names
+def summarize(runs):
+    first, second = BUILDS
     out = {"pairs": len(runs)}
     for key in ("rate", "wall_rate"):
         before = [p[first][key] for p in runs]
@@ -129,8 +128,8 @@ def environment(bins):
     return env
 
 
-def table(cells, names=LEGACY):
-    first, second = names
+def table(cells):
+    first, second = BUILDS
     lines = [f"| mode | workload | W | {first.title()} median (min-max) | {second.title()} median (min-max) | ratio | 95% CI | pairs | label | goal | wall ratio |",
              "|---|---|---|---|---|---|---|---|---|---|---|"]
     for c in cells:
@@ -144,10 +143,8 @@ def table(cells, names=LEGACY):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
-    for old, new in zip(LEGACY, BUILDS):
-        group = ap.add_mutually_exclusive_group(required=True)
-        group.add_argument("--" + old)
-        group.add_argument("--" + new)
+    for name in BUILDS:
+        ap.add_argument("--" + name, required=True)
     ap.add_argument("--workers", type=int, nargs="+", help="worker counts (default: 1 and CPU count)")
     ap.add_argument("--out", required=True, help="raw JSON output path")
     ap.add_argument("--pairs", type=int, default=5)
@@ -156,10 +153,9 @@ def main(argv=None):
     ap.add_argument("--seconds", type=float, default=10,
                     help="duration for A and target for B at baseline speed (default: 10)")
     a = ap.parse_args(argv)
-    names = LEGACY if a.go is not None else BUILDS
-    bins = {name: getattr(a, name) for name in names}
+    bins = {name: getattr(a, name) for name in BUILDS}
     if not all(bins.values()):
-        ap.error("use --go and --rust together, or --baseline and --candidate")
+        ap.error("--baseline and --candidate must not be empty")
     if not 1e-9 <= a.seconds < 2**63 / 1e9 or not math.isfinite(a.pause) or a.pause < 0:
         ap.error("expected a positive duration in range and a nonnegative pause")
     if not 1 <= a.pairs <= a.max_pairs:
@@ -172,30 +168,30 @@ def main(argv=None):
     cells = []
     for mode in MODES:
         for workers in dict.fromkeys(counts):
-            n = calibrate(bins[names[0]], mode, workers, a.seconds)
+            n = calibrate(bins["baseline"], mode, workers, a.seconds)
             time.sleep(a.pause)
             for workload in ("A", "B"):
                 runs, i = [], -1  # i == -1 is the discarded warm-up pair
                 while True:
                     pair = {}
-                    for who in order(max(i, 0), names):
+                    for who in order(max(i, 0)):
                         pair[who] = measure(bins[who], workload, mode, workers, n, a.seconds)
                         time.sleep(a.pause)
                     if i >= 0:
                         runs.append(pair)
                     i += 1
                     if len(runs) >= a.pairs and (len(runs) >= a.max_pairs or
-                            summarize(runs, names)["rate"]["label"] != "INCONCLUSIVE"):
+                            summarize(runs)["rate"]["label"] != "INCONCLUSIVE"):
                         break
                 cells.append({"mode": mode, "workload": workload, "workers": workers,
                               "max_attempts": n if workload == "B" else None,
-                              "runs": runs, "summary": summarize(runs, names)})
+                              "runs": runs, "summary": summarize(runs)})
                 print(f"{mode} {workload} W={workers}: {cells[-1]['summary']['rate']['ratio_median']:.3f}",
                       file=sys.stderr, flush=True)
     env["thermal_after"] = sh("pmset", "-g", "therm")
     with open(a.out, "w") as f:
         json.dump({"environment": env, "cells": cells}, f, indent=1)
-    print(table(cells, names))
+    print(table(cells))
 
 
 if __name__ == "__main__":
