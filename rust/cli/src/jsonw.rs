@@ -2,6 +2,8 @@
 //! (decision O-1: no `serde`). The public result is the only JSON this tool
 //! writes, so only the pieces it needs exist: strings, `u64` and `f64`.
 
+use std::io::Write;
+
 use crate::encode::hex_into;
 
 /// `elapsed_seconds` was NaN or infinite. Go's `json.Marshal` fails with
@@ -68,9 +70,15 @@ fn push_valid(out: &mut Vec<u8>, text: &str) {
     }
 }
 
+// Vec<u8> writes are infallible, as are the primitive number formatters
+// used here. Write into the existing result instead of allocating strings.
+fn push_number(out: &mut Vec<u8>, number: std::fmt::Arguments<'_>) {
+    let _ = out.write_fmt(number);
+}
+
 /// Appends `n` in decimal.
 pub(crate) fn push_u64(out: &mut Vec<u8>, n: u64) {
-    out.extend_from_slice(n.to_string().as_bytes());
+    push_number(out, format_args!("{n}"));
 }
 
 /// Appends `x` as Go's encoder does: the shortest round-trip decimal, in the
@@ -81,18 +89,19 @@ pub(crate) fn push_f64(out: &mut Vec<u8>, x: f64) -> Result<(), NonFinite> {
         return Err(NonFinite);
     }
     let abs = x.abs();
-    let text = if abs != 0.0 && !(1e-6..1e21).contains(&abs) {
+    if abs != 0.0 && !(1e-6..1e21).contains(&abs) {
         // Rust's `{:e}` prints `1e21` and `9.99e-7`; Go wants `1e+21`.
-        let text = format!("{x:e}");
-        match text.split_once('e') {
-            Some((mantissa, exp)) if !exp.starts_with('-') => format!("{mantissa}e+{exp}"),
-            _ => text,
+        let start = out.len();
+        push_number(out, format_args!("{x:e}"));
+        if abs >= 1e21
+            && let Some(i) = out[start..].iter().position(|&byte| byte == b'e')
+        {
+            out.insert(start + i + 1, b'+');
         }
     } else {
         // `{}` never uses an exponent, and prints whole values without ".0".
-        format!("{x}")
-    };
-    out.extend_from_slice(text.as_bytes());
+        push_number(out, format_args!("{x}"));
+    }
     Ok(())
 }
 
@@ -178,6 +187,17 @@ mod tests {
         ] {
             assert_eq!(f(x), want, "value {x:e}");
         }
+    }
+
+    #[test]
+    fn numbers_append_without_changing_preceding_bytes() {
+        let mut out = b"elapsed_seconds=".to_vec();
+        push_f64(&mut out, -1e21).unwrap();
+        out.push(b',');
+        push_f64(&mut out, -1e-7).unwrap();
+        out.push(b',');
+        push_u64(&mut out, 0);
+        assert_eq!(out, b"elapsed_seconds=-1e+21,-1e-7,0");
     }
 
     #[test]

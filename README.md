@@ -20,19 +20,20 @@ gates pass. Release-candidate tags (`-rc.N`) are built, checked and attested, bu
 not published.
 
 Verify the download with the [GitHub CLI](https://cli.github.com/), in the download
-folder. On Linux, for v2.0.1:
+folder. The following Linux example assumes v2.0.2 has been published. Use the tag
+and filenames of the release you downloaded.
 
 ```bash
 gh attestation verify SHA256SUMS --bundle SHA256SUMS.sigstore.json \
-  --repo CyberKiska/lxmf-vanity-address-generator --source-ref refs/tags/v2.0.1
+  --repo CyberKiska/lxmf-vanity-address-generator --source-ref refs/tags/v2.0.2
 sha256sum --ignore-missing -c SHA256SUMS
-unzip lxmf-vanity-v2.0.1-linux-amd64.zip
-./lxmf-vanity-v2.0.1-linux-amd64/lxmf-vanity --version
+unzip lxmf-vanity-v2.0.2-linux-amd64.zip
+./lxmf-vanity-v2.0.2-linux-amd64/lxmf-vanity --version
 ```
 
 On macOS use `shasum -a 256 --ignore-missing -c SHA256SUMS`. On Windows compare
 `(Get-FileHash <zip>).Hash` with the zip's line in `SHA256SUMS`. `gh release verify
-v2.0.1 --repo CyberKiska/lxmf-vanity-address-generator` checks the release itself,
+v2.0.2 --repo CyberKiska/lxmf-vanity-address-generator` checks the release itself,
 and each executable is also attested on its own (see [Development and
 distribution](#development-and-distribution)). Checksums detect corruption; the
 signature and the attestations bind the bytes to the tagged build. Pull-request
@@ -54,14 +55,14 @@ Build from source with the Rust toolchain that `rust/rust-toolchain.toml` pins
 (1.100.1; `rustup` selects it automatically), from the release tag:
 
 ```bash
-git clone --branch v2.0.1 https://github.com/CyberKiska/lxmf-vanity-address-generator.git
+git clone --branch v2.0.2 https://github.com/CyberKiska/lxmf-vanity-address-generator.git
 cd lxmf-vanity-address-generator
 cargo install --locked --path rust/cli
 lxmf-vanity --version
 ```
 
 The command is named `lxmf-vanity`, like the downloads. A source build reports
-`2.0.1`; release builds report the tag, `v2.0.1`. The attested release builds are the
+`2.0.2`; release builds report the tag, `v2.0.2`. The attested release builds are the
 qualified artifacts: a plain source build on Linux is dynamically linked, and
 `go install` cannot install version 2.
 
@@ -358,7 +359,7 @@ executable and each zip after those gates pass, and a separate one for
 executable with:
 
 ```bash
-gh attestation verify ./lxmf-vanity-v2.0.1-linux-amd64/lxmf-vanity --repo CyberKiska/lxmf-vanity-address-generator
+gh attestation verify ./lxmf-vanity-v2.0.2-linux-amd64/lxmf-vanity --repo CyberKiska/lxmf-vanity-address-generator
 ```
 
 Checksums detect corruption; provenance verification binds the bytes to their

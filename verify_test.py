@@ -20,11 +20,18 @@ class VerifyScriptTests(unittest.TestCase):
         pathlib.Path(self.identity_path).write_bytes(self.private)
         self.manual_result = (bytes.fromhex("11" * 16), bytes.fromhex("22" * 16), bytes(64))
 
-    def run_main(self, result, *, manual_only=False, expected=None):
-        args = argparse.Namespace(no_metadata=False, identity_file=self.identity_path, manual_only=manual_only, expect_rns_version=expected, provider="auto")
-        with mock.patch.object(verify, "parse_args", return_value=args), mock.patch.object(verify, "compute_lxmf_address", return_value=self.manual_result), mock.patch.object(verify, "verify_with_reticulum", return_value=result):
-            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                return verify.main()
+    def run_main(self, result, *, manual_only=False, expected=None, no_metadata=False,
+                 manual_error=None, reference_error=None):
+        args = argparse.Namespace(no_metadata=no_metadata, identity_file=self.identity_path,
+                                  manual_only=manual_only, expect_rns_version=expected, provider="auto")
+        self.output, self.errors = io.StringIO(), io.StringIO()
+        with mock.patch.object(verify, "parse_args", return_value=args), \
+                mock.patch.object(verify, "compute_lxmf_address", return_value=self.manual_result,
+                                  side_effect=manual_error), \
+                mock.patch.object(verify, "verify_with_reticulum", return_value=result,
+                                  side_effect=reference_error), \
+                contextlib.redirect_stdout(self.output), contextlib.redirect_stderr(self.errors):
+            return verify.main()
 
     def reference_result(self, version="1.5.2"):
         return {
@@ -36,18 +43,26 @@ class VerifyScriptTests(unittest.TestCase):
 
     def test_missing_reference_fails_closed(self):
         self.assertEqual(self.run_main(None), 2)
+        self.assertIn("Reticulum is not installed", self.errors.getvalue())
         self.assertEqual(self.run_main(None, manual_only=True), 0)
 
-    def test_reference_exception_does_not_disclose_private_material(self):
-        args = argparse.Namespace(no_metadata=True, identity_file=self.identity_path,
-                                  manual_only=False, expect_rns_version=None, provider="auto")
-        output, errors = io.StringIO(), io.StringIO()
-        with mock.patch.object(verify, "compute_lxmf_address", return_value=self.manual_result), \
-                mock.patch.object(verify, "verify_with_reticulum", side_effect=ValueError(self.private.hex())), \
-                contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
-            self.assertEqual(verify.verify_identity(args), 1)
-        self.assertNotIn(self.private.hex(), output.getvalue() + errors.getvalue())
-        self.assertIn("ValueError", errors.getvalue())
+    def test_only_missing_rns_reports_reference_absent(self):
+        with mock.patch.object(verify, "load_reticulum", side_effect=ModuleNotFoundError(name="RNS")):
+            self.assertIsNone(verify.verify_with_reticulum(self.private))
+        with mock.patch.object(verify, "load_reticulum", side_effect=ModuleNotFoundError(name="dependency")):
+            with self.assertRaises(ModuleNotFoundError):
+                verify.verify_with_reticulum(self.private)
+
+    def test_provider_exceptions_do_not_disclose_private_material(self):
+        secret = self.private.hex()
+        for stage in ("manual_error", "reference_error"):
+            for error, status in ((ValueError(secret), 1), (RuntimeError(secret), 1),
+                                  (ImportError(secret), 2), (ModuleNotFoundError(secret, name=secret), 2)):
+                with self.subTest(stage=stage, error=type(error).__name__):
+                    self.assertEqual(self.run_main(self.reference_result(), **{stage: error}), status)
+                    self.assertNotIn(secret, self.output.getvalue() + self.errors.getvalue())
+                    self.assertIn(type(error).__name__, self.errors.getvalue())
+                    self.assertNotIn("SUCCESS", self.output.getvalue())
 
     def test_matching_behavior_accepts_different_versions(self):
         for version in ("1.4.2", "1.5.2", "future-test-version"):
@@ -126,6 +141,21 @@ class VerifyScriptTests(unittest.TestCase):
 
     def test_missing_metadata_is_optional(self):
         self.assertIsNone(verify.verify_txt_file(*self.manual_result, self.private, self.identity_path))
+
+    def test_reference_summary_reports_only_checked_metadata(self):
+        sidecar = pathlib.Path(self.identity_path + ".txt")
+        self.assertEqual(self.run_main(self.reference_result()), 0)
+        self.assertIn("no sidecar", self.output.getvalue())
+        self.assertNotIn("✓ metadata", self.output.getvalue())
+        sidecar.write_text("invalid", encoding="utf-8")
+        self.assertEqual(self.run_main(self.reference_result(), no_metadata=True), 0)
+        self.assertIn("explicitly skips", self.output.getvalue())
+        self.assertNotIn("✓ metadata", self.output.getvalue())
+        self.assertEqual(self.run_main(self.reference_result()), 1)
+        self.assertIn("  ✗ metadata", self.output.getvalue().splitlines())
+        sidecar.write_text(self.metadata(), encoding="utf-8")
+        self.assertEqual(self.run_main(self.reference_result()), 0)
+        self.assertIn("  ✓ metadata", self.output.getvalue().splitlines())
 
     def test_legacy_sidecar_has_actionable_diagnostic(self):
         content = self.metadata() + "\nPrivate Key (Base64):\n  PUBLIC-TEST-EXPORT"

@@ -13,6 +13,7 @@ import shutil
 import signal
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -800,6 +801,70 @@ class SecretScanningTests(FakeBinaryTest):
         launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{self.script}" candidate "$@"\n')
         launcher.chmod(0o755)
         return str(launcher)
+
+
+class CorpusSchedulingTests(FakeBinaryTest):
+    def test_only_public_corpus_inspections_run_in_workers(self):
+        cases = load_cases()
+        corpus = [c for c in cases if c.id.startswith("protocol.corpus.")]
+        self.assertEqual(len(corpus), 524)
+        self.assertEqual([c.id for c in cases if run._corpus_inspection(c)], [c.id for c in corpus])
+        self.assertFalse(run._corpus_inspection(dataclasses.replace(corpus[0], args=("--version",))))
+        self.assertFalse(run._corpus_inspection(dataclasses.replace(corpus[0], stdout_closed=True)))
+
+    def test_order_and_worker_limit_across_batches_and_serial_boundaries(self):
+        corpus = [c for c in load_cases() if c.id.startswith("protocol.corpus.")]
+        middle = Case("protocol.golden.middle", "serial inspection", args=("--inspect", "input"))
+        last = Case("unit.last", "serial")
+        selected = [*corpus[:36], middle, *corpus[36:40], last]
+        ready = threading.Barrier(4, timeout=10)
+        later_started = threading.Event()
+
+        def observe(case):
+            if case in corpus[:4]:
+                ready.wait()
+            if case is corpus[0]:
+                self.assertTrue(later_started.wait(10))
+            if case is corpus[4]:
+                later_started.set()
+            return case, threading.current_thread()
+
+        workers = set()
+        observed = []
+        for case, thread in run._ordered_results(selected, observe):
+            observed.append(case.id)
+            if case in (middle, last):
+                self.assertIs(thread, threading.current_thread())
+                self.assertFalse(any(t.is_alive() for t in workers))
+                if case is middle:
+                    self.assertEqual(len(workers), 4)
+                workers.clear()
+            else:
+                self.assertIsNot(thread, threading.current_thread())
+                workers.add(thread)
+        self.assertEqual(observed, [c.id for c in selected])
+
+    def test_differential_failure_keeps_only_its_own_inputs_and_reports_in_order(self):
+        corpus = [c for c in load_cases() if c.id.startswith("protocol.corpus.")]
+        # The fake inspector always exits 0 and prints the same JSON for an existing file.
+        cases = [dataclasses.replace(c, expect=Expectation(exit_code=4 if i == 1 else 0, files={}))
+                 for i, c in enumerate(corpus[40:44])]
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory, "report.json")
+            keep = Path(directory, "failed")
+            with mock.patch.object(harness.Target, "from_path", side_effect=self.target), contextlib.redirect_stdout(out):
+                status = run.main(["--binary", "candidate", "--reference", "reference", "--report", str(report),
+                                   "--keep-failed", str(keep)], cases=cases)
+            self.assertEqual(status, 1)
+            self.assertEqual(list(keep.iterdir()), [keep / cases[1].id])
+            for role in ("reference", "candidate"):
+                self.assertTrue((keep / cases[1].id / role / "identity-v010").is_file())
+            rows = json.loads(report.read_text(encoding="utf-8"))["cases"]
+        self.assertEqual([r["id"] for r in rows], [c.id for c in cases])
+        self.assertEqual([r["status"] for r in rows], ["PASS", "FAIL", "PASS", "PASS"])
+        self.assertEqual([line for line in out.getvalue().splitlines() if line.startswith(("PASS ", "FAIL "))],
+                         [f"{r['status']} {r['id']}" for r in rows])
 
 
 @unittest.skipUnless(POSIX, "the entry point tests use an executable launcher script")

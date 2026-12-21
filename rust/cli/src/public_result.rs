@@ -103,9 +103,16 @@ impl PublicResult {
         self.public = Some(*identity);
     }
 
+    fn initial_json_capacity(&self) -> usize {
+        // The Go fixtures below fit in 256 bytes without an identity. With
+        // the five hex fields even the minimal result exceeds 512 bytes.
+        // Longer paths, notices and escaped strings can still grow the Vec.
+        if self.public.is_some() { 1024 } else { 256 }
+    }
+
     /// `json.Marshal(result)` followed by `\n`.
     pub(crate) fn to_json(&self) -> Result<Vec<u8>, NonFinite> {
-        let mut out = Vec::with_capacity(512);
+        let mut out = Vec::with_capacity(self.initial_json_capacity());
         out.extend_from_slice(b"{\"status\":");
         jsonw::push_string(&mut out, self.status.as_bytes());
         if let Some(id) = &self.public {
@@ -236,7 +243,9 @@ mod tests {
 
     fn fixed(mut r: PublicResult) -> String {
         r.version = "5bbe76e".to_owned();
-        String::from_utf8(r.to_json().unwrap()).unwrap()
+        let json = r.to_json().unwrap();
+        assert!(json.len() <= r.initial_json_capacity());
+        String::from_utf8(json).unwrap()
     }
 
     // How: the reference binary (main-5bbe76e, darwin-arm64) run on a 64-byte
@@ -374,6 +383,21 @@ mod tests {
     fn unix_paths_keep_raw_bytes_in_text_and_replace_invalid_ones_in_json() {
         let p = PathBytes::new(b"\xff\x61".to_vec(), false);
         assert_eq!(&p.go_bytes()[..], b"\xff\x61");
+    }
+
+    #[test]
+    fn escaped_paths_can_exceed_the_initial_capacity() {
+        let mut r = PublicResult::new(b"segmented");
+        r.identity(&golden());
+        r.verified_files
+            .push(PathBytes::new(vec![b'&'; 256], false));
+        let json = String::from_utf8(r.to_json().unwrap()).unwrap();
+        assert!(json.len() > r.initial_json_capacity());
+        assert!(json.contains(&format!(
+            r#""verified_files":["{}"]"#,
+            r"\u0026".repeat(256)
+        )));
+        assert!(json.ends_with("}\n"));
     }
 
     #[test]
