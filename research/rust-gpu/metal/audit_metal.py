@@ -5,6 +5,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -56,10 +57,29 @@ def check_report(lines, fixture, lanes, batch, keys, matches):
     require(lines[len(expected) + len(matches):] == snapshots, "public key buffer differs")
 
 
+def public_audit(metal, directory, fixture, source, batch):
+    """Restart a fixed public test once. Never resume a command queue or merge outputs."""
+    original = bytes(fixture)
+    for attempt in range(2):
+        path = directory / f"fixture-{attempt}.bin"
+        path.write_bytes(original)
+        try:
+            result = subprocess.run([metal, path, source, "audit", str(batch)], stdin=subprocess.DEVNULL,
+                                    capture_output=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            # run() has killed and waited for the subprocess. Its output is unusable.
+            pass
+        else:
+            if result.returncode == 0:
+                return result.stdout.decode("ascii")
+            require(result.returncode == os.EX_TEMPFAIL, f"Metal host failed, exit {result.returncode}")
+        require(attempt == 0, "Metal audit failed again after one restart")
+        print("Metal audit interrupted. Discarding output and restarting the public test once.",
+              file=sys.stderr)
+
+
 def dispatch(metal, directory, fixture, lanes, batch, keys, matches):
-    path = directory / "fixture.bin"
-    path.write_bytes(fixture)
-    output = run(metal, path, HERE / "walk.metal", "audit", str(batch))
+    output = public_audit(metal, directory, fixture, HERE / "walk.metal", batch)
     check_report(output.splitlines(), fixture, lanes, batch, keys, matches)
 
 
@@ -131,9 +151,7 @@ def field_checks(metal, directory):
     source.write_text(helpers + "constant uint pairs[33][20] = {\n" + table + "\n};\n"
                       + (HERE / "field_checks.metal").read_text())
     fixture = host.encode_fixture(33, "f", "c")
-    path = directory / "field.bin"
-    path.write_bytes(fixture)
-    output = run(metal, path, source, "audit", "8")
+    output = public_audit(metal, directory, fixture, source, 8)
     check_report(output.splitlines(), fixture, 33, 8, expected * 2, [])
     print("264 field outputs including unreduced values and loose carries matched twice")
 

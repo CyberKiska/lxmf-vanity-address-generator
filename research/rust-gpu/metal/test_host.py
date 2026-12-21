@@ -171,6 +171,48 @@ class ReportTests(unittest.TestCase):
                 self.check_report(report)
 
 
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.directory = Path(work.name)
+        self.fixture = host.encode_fixture(1, "f", "c")
+        self.temporary = subprocess.CompletedProcess([], os.EX_TEMPFAIL, b"partial", b"private")
+        self.timeout = subprocess.TimeoutExpired(["metal"], 30, output=b"partial")
+        self.success = subprocess.CompletedProcess([], 0, b"fresh", b"")
+
+    def run_audit(self):
+        return audit_metal.public_audit(Path("metal"), self.directory, self.fixture, Path("walk.metal"), 1)
+
+    def test_restart_from_original_fixture_discards_partial_output(self):
+        for interruption in (self.temporary, self.timeout):
+            errors = io.StringIO()
+            with patch("subprocess.run", side_effect=[interruption, self.success]) as run, redirect_stderr(errors):
+                self.assertEqual(self.run_audit(), "fresh")
+            self.assertEqual(run.call_count, 2)
+            paths = [call.args[0][1] for call in run.call_args_list]
+            self.assertNotEqual(*paths)
+            for path in paths:
+                self.assertEqual(path.read_bytes(), self.fixture)
+            self.assertEqual(errors.getvalue().count("restarting"), 1)
+            self.assertNotIn("partial", errors.getvalue())
+            self.assertNotIn("private", errors.getvalue())
+
+    def test_repeated_failure_is_terminal(self):
+        for second in (self.timeout, self.temporary):
+            with patch("subprocess.run", side_effect=[self.temporary, second]) as run, redirect_stderr(io.StringIO()):
+                with self.assertRaisesRegex(ValueError, "after one restart"):
+                    self.run_audit()
+            self.assertEqual(run.call_count, 2)
+
+    def test_no_retry_for_bad_batch_signal_or_invalid_report(self):
+        for rc in (1, -9, 0):
+            with patch("subprocess.run", return_value=subprocess.CompletedProcess([], rc, b"bad", b"")) as run:
+                with self.assertRaises(ValueError):
+                    audit_metal.dispatch(Path("metal"), self.directory, self.fixture, 1, 1, [bytes(32)], [])
+            self.assertEqual(run.call_count, 1)
+
+
 @unittest.skipUnless(os.environ.get("METAL_HOST"), "set METAL_HOST to test the compiled Swift host")
 class SwiftInputTests(unittest.TestCase):
     """Invalid inputs must be rejected before device creation, even on a headless runner."""

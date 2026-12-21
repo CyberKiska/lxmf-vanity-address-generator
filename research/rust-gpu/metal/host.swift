@@ -12,7 +12,11 @@ private let pinsDigest = "a36b7da3bbe002480b7cb0080baf6fae95a8410d0deebc5053aebb
 
 struct Failure: Error {
     let message: String
-    init(_ message: String) { self.message = message }
+    let retryable: Bool
+    init(_ message: String, retryable: Bool = false) {
+        self.message = message
+        self.retryable = retryable
+    }
 }
 
 enum Stage: String { case both, ec, hash }
@@ -78,12 +82,48 @@ func checkPublicSetup(_ data: Data, shader: String, singleVector: Bool) throws {
     }
 }
 
-func finish(_ buffer: MTLCommandBuffer) throws -> Double {
-    buffer.waitUntilCompleted()
-    guard buffer.status == .completed, buffer.error == nil else {
-        throw Failure("Metal command failed, discarding the run")
+struct Completion {
+    let signal = DispatchSemaphore(value: 0)
+    let deadline: DispatchTime
+
+    init(deadline: DispatchTime = .now() + .seconds(10)) { self.deadline = deadline }
+
+    func wait(status: @autoclosure () -> MTLCommandBufferStatus,
+              error: @autoclosure () -> Error?) throws {
+        guard signal.wait(timeout: deadline) == .success, DispatchTime.now() <= deadline else {
+            throw Failure("Metal completion timed out, discarding the run", retryable: true)
+        }
+        let state = status(), failure = error()
+        guard state == .completed && failure == nil else {
+            var retryable = false
+            if state == .error, let issue = failure as? MTLCommandBufferError {
+                retryable = issue.code == .timeout
+                if #unavailable(macOS 27) {
+                    retryable = retryable || issue.code == .deviceRemoved
+                }
+            }
+            throw Failure("Metal command failed, discarding the run", retryable: retryable)
+        }
     }
-    return buffer.gpuEndTime - buffer.gpuStartTime
+}
+
+struct Submission {
+    private let buffer: MTLCommandBuffer
+    private let completion = Completion()
+
+    init(_ buffer: MTLCommandBuffer) {
+        self.buffer = buffer
+        // Register before commit. A late callback owns only its semaphore,
+        // never mutable state or a pointer into a discarded run.
+        let signal = completion.signal
+        buffer.addCompletedHandler { _ in signal.signal() }
+        buffer.commit()
+    }
+
+    func finish() throws -> Double {
+        try completion.wait(status: buffer.status, error: buffer.error)
+        return buffer.gpuEndTime - buffer.gpuStartTime
+    }
 }
 
 func checkProgress(_ progress: MTLBuffer, lanes: Int, launches: Int) throws {
@@ -178,8 +218,7 @@ func run(_ a: [String]) throws {
         }
         blit.fill(buffer: keys, range: 0..<keys.length, value: 0)
         blit.endEncoding()
-        cb.commit()
-        _ = try finish(cb)
+        _ = try Submission(cb).finish()
     }
 
     func group(_ p: MTLComputePipelineState) -> MTLSize {
@@ -187,7 +226,7 @@ func run(_ a: [String]) throws {
     }
     var launches = 0
     var gpuTime = 0.0
-    var previous: MTLCommandBuffer?
+    var previous: Submission?
     let start = DispatchTime.now().uptimeNanoseconds
     func elapsed() -> Double { Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9 }
     let dispatches = audit ? 1 : 4
@@ -225,17 +264,16 @@ func run(_ a: [String]) throws {
             guard let blit = cb.makeBlitCommandEncoder() else { throw Failure("cannot encode test readback") }
             blit.copy(from: keys, sourceOffset: 0, to: readback, destinationOffset: 0, size: publicKeyBytes)
             blit.endEncoding()
-            cb.commit()
-            _ = try finish(cb)
+            _ = try Submission(cb).finish()
             try checkProgress(progress, lanes: lanes, launches: launches)
             snapshots.append(hexDigest(Data(bytes: readback.contents(), count: publicKeyBytes)))
         } else {
-            cb.commit()
-            if let previous { gpuTime += try finish(previous) }
-            previous = cb
+            let submitted = Submission(cb)
+            if let previous { gpuTime += try previous.finish() }
+            previous = submitted
         }
     } while audit ? launches < (lanes == 1 ? 1 : 2) : elapsed() < seconds
-    if let previous { gpuTime += try finish(previous) }
+    if let previous { gpuTime += try previous.finish() }
     let wall = elapsed()
     // Read shared progress only after all writers have completed.
     if !audit && stage != .hash { try checkProgress(progress, lanes: lanes, launches: launches) }
@@ -253,10 +291,42 @@ func run(_ a: [String]) throws {
     FileHandle.standardError.write(Data(timing.utf8))
 }
 
+#if TEST_COMPLETION
+// Offline executable. No Metal device or synthetic driver fault is required.
+func expectFailure(_ completion: Completion, _ status: MTLCommandBufferStatus,
+                   _ error: Error?, retryable: Bool) {
+    do {
+        try completion.wait(status: status, error: error)
+        fatalError("failed command accepted")
+    } catch let failure as Failure {
+        precondition(failure.retryable == retryable)
+    } catch { fatalError("unexpected error type") }
+}
+
+let expired = Completion(deadline: .now())
+expectFailure(expired, .completed, nil, retryable: true)
+expired.signal.signal() // A late callback cannot release the next submission.
+expectFailure(Completion(deadline: .now()), .completed, nil, retryable: true)
+for (status, error, retryable) in [
+    (MTLCommandBufferStatus.error, MTLCommandBufferError(.timeout), true),
+    (.error, MTLCommandBufferError(.invalidResource), false),
+    (.completed, MTLCommandBufferError(.timeout), false),
+    (.scheduled, nil, false), (.error, nil, false)
+] as [(MTLCommandBufferStatus, Error?, Bool)] {
+    let failed = Completion()
+    failed.signal.signal()
+    expectFailure(failed, status, error, retryable: retryable)
+}
+let completed = Completion()
+completed.signal.signal()
+try completed.wait(status: .completed, error: nil)
+print("Metal completion checks passed")
+#else
 do {
     try run(CommandLine.arguments)
 } catch {
     let message = (error as? Failure)?.message ?? "setup read or Metal compilation failed"
     FileHandle.standardError.write(Data("Metal benchmark failed: \(message)\n".utf8))
-    exit(1)
+    exit((error as? Failure)?.retryable == true ? EX_TEMPFAIL : 1)
 }
+#endif
