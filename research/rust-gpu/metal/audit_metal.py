@@ -92,6 +92,52 @@ def negative_controls(metal, directory):
     print("Four full-address negative controls passed")
 
 
+def field_cases():
+    # Preserve the raw representations of p and p+1. host.limbs would
+    # reduce them on the CPU, hiding a device canonicalization error.
+    p = 2**255 - 19
+    widths = [26, 25] * 5
+    offsets = [sum(widths[:i]) for i in range(10)]
+
+    def unpack(x):
+        return [(x >> offset) % (1 << width) for offset, width in zip(offsets, widths)]
+
+    values = [0, 1, 2, p - 2, p - 1, p, p + 1, 2**255 - 1]
+    values.extend((1 << offset) - 1 for offset in offsets[1:])
+    values.extend([1 << i for i in (25, 51, 64, 127, 192, 254)])
+    inputs = [unpack(x) for x in values]
+    for i, width in enumerate(widths):
+        loose = unpack(2**255 - 1)
+        loose[i] = 1 << width
+        inputs.append(loose)
+        values.append(2**255 - 1 + (1 << offsets[i]))
+    rows, expected = [], [[] for _ in range(8)]
+    for i, (x, limbs) in enumerate(zip(values, inputs, strict=True)):
+        y = [p - 1, 1, 2, 2**255 - 1, p + 1, 1 << 254][i % 6]
+        rows.append(limbs + unpack(y))
+        for result, value in zip(expected, [x, y, x + y, x - y, y - x, x * y, x * x, pow(y, -1, p)],
+                                 strict=True):
+            result.append((value % p).to_bytes(32, "little"))
+    require(len(rows) == 33, "unexpected field test geometry")
+    return rows, [key for step in expected for key in step]
+
+
+def field_checks(metal, directory):
+    rows, expected = field_cases()
+    helpers, sep, _ = (HERE / "walk.metal").read_text().partition("kernel void walk(")
+    require(sep, "missing field helper section")
+    table = ",\n".join("{" + ",".join(map(str, row)) + "}" for row in rows)
+    source = directory / "field.metal"
+    source.write_text(helpers + "constant uint pairs[33][20] = {\n" + table + "\n};\n"
+                      + (HERE / "field_checks.metal").read_text())
+    fixture = host.encode_fixture(33, "f", "c")
+    path = directory / "field.bin"
+    path.write_bytes(fixture)
+    output = run(metal, path, source, "audit", "8")
+    check_report(output.splitlines(), fixture, 33, 8, expected * 2, [])
+    print("264 field outputs including unreduced values and loose carries matched twice")
+
+
 def rejected(metal, path, source, batch, mode, error):
     result = subprocess.run([metal, path, source, mode, str(batch)], stdin=subprocess.DEVNULL,
                             capture_output=True, text=True, timeout=30)
@@ -195,6 +241,7 @@ def main():
             directory = Path(tmp)
             pins = "public-fixtures.sha256"
             (directory / pins).write_bytes((HERE / pins).read_bytes())
+            field_checks(metal, directory)
             corpus(metal, directory)
             negative_controls(metal, directory)
             grid(metal, cli, directory, 33, 8)
