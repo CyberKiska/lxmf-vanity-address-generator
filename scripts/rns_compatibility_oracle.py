@@ -235,7 +235,7 @@ def main():
     output.add_argument("--write", type=Path)
     parser.add_argument("--checks", choices=("core", "interop", "all"), default="all")
     parser.add_argument("--lxmf", choices=("required", "auto", "off"), default="auto")
-    parser.add_argument("--binary", type=Path, help="also test a compiled Go CLI")
+    parser.add_argument("--binary", type=Path, help="also test a compiled CLI")
     parser.add_argument("--expect-rns-version", help="optional exact CI version assertion")
     parser.add_argument("--provider", choices=("auto", "pyca", "internal"), default="auto")
     args = parser.parse_args()
