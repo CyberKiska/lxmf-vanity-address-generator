@@ -155,7 +155,8 @@ jobs:
 
   # Each target is built twice, on two fresh runners. Only the "release" copy is checked,
   # executed, attested and published; "rebuild" exists to compare bytes. Only the release
-  # bundles match "lxmf-vanity-*".
+  # bundles match "lxmf-vanity-*". Pull requests skip the macOS rebuild: GitHub's macOS runners are
+  # scarce, and a difference there is only a warning.
   rust-build:
     name: Rust ${{ matrix.copy }} build (${{ matrix.platform.goos }}/${{ matrix.platform.goarch }})
     needs: build
@@ -173,6 +174,7 @@ jobs:
           - {goos: darwin, goarch: arm64, runner: macos-latest, target: aarch64-apple-darwin}
           - {goos: windows, goarch: amd64, runner: windows-latest, target: x86_64-pc-windows-msvc}
           - {goos: windows, goarch: arm64, runner: windows-11-arm, target: aarch64-pc-windows-msvc}
+        exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"copy":"rebuild","platform":{"goos":"darwin","goarch":"arm64","runner":"macos-latest","target":"aarch64-apple-darwin"}}]' || '[]') }}
     env:
       RUSTUP_TOOLCHAIN: 1.100.1
       TARGET_OS: ${{ matrix.platform.goos }}
@@ -433,6 +435,10 @@ jobs:
             first="release/lxmf-vanity-$name/$file"
             second="rebuild/rebuild-lxmf-vanity-$name/$file"
             test -s "$first"
+            if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$name" = darwin-arm64 ]; then
+              echo "$file: not rebuilt on pull requests" | tee -a "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
             test -s "$second"
             if cmp -s "$first" "$second"; then
               echo "$file: reproducible, sha256 $(sha256sum "$first" | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -8,6 +8,9 @@ updates:
       - "dependencies"
     commit-message:
       prefix: "ci"
+    groups:
+      ci:
+        patterns: ["*"]
 
   - package-ecosystem: "pip"
     directory: "/"
@@ -17,3 +20,33 @@ updates:
       - "dependencies"
     commit-message:
       prefix: "test"
+    groups:
+      test:
+        patterns: ["*"]
+
+  # Go v1 maintenance line. Dependabot reads this file only from the default branch.
+  - package-ecosystem: "github-actions"
+    directories: ["/", "/.github/actions/upload-binary"]
+    target-branch: "release/v1"
+    schedule:
+      interval: "weekly"
+    labels:
+      - "dependencies"
+    commit-message:
+      prefix: "ci"
+    groups:
+      ci:
+        patterns: ["*"]
+
+  - package-ecosystem: "pip"
+    directory: "/"
+    target-branch: "release/v1"
+    schedule:
+      interval: "weekly"
+    labels:
+      - "dependencies"
+    commit-message:
+      prefix: "test"
+    groups:
+      test:
+        patterns: ["*"]

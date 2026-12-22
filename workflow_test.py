@@ -389,6 +389,12 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertEqual(matrix["copy"], ["release", "rebuild"])
         platforms = matrix["platform"]
         self.assertCountEqual([m["target"] for m in platforms], RELEASE_TARGETS)
+        # Only pull requests leave a build out: the macOS rebuild. The entry must equal its platform.
+        condition, excluded, otherwise = re.fullmatch(
+            r"\$\{\{ fromJSON\((.+) && '(.+)' \|\| '(.+)'\) \}\}", matrix["exclude"]).groups()
+        self.assertEqual((condition, json.loads(otherwise)), ("github.event_name == 'pull_request'", []))
+        self.assertEqual(json.loads(excluded), [{"copy": "rebuild", "platform": next(
+            m for m in platforms if m["goos"] == "darwin")}])
         native = [(m["goos"], m["goarch"], m["runner"]) for m in jobs["smoke"]["strategy"]["matrix"]["include"]]
         self.assertEqual([(m["goos"], m["goarch"], m["runner"]) for m in platforms], native)
         smoke = jobs["smoke"]["strategy"]["matrix"]["include"]
@@ -630,14 +636,20 @@ class WorkflowPolicyTests(unittest.TestCase):
                 if changed:
                     bundle = changed.removesuffix(".exe")
                     Path(directory, f"rebuild/rebuild-lxmf-vanity-{bundle}/lxmf-vanity-{changed}").write_bytes(b"x")
-                result = self.run_script(script, directory, GITHUB_STEP_SUMMARY="summary")
+                result = self.run_script(script, directory, GITHUB_STEP_SUMMARY="summary", GITHUB_EVENT_NAME="push")
                 self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
                 summary = Path(directory, "summary").read_text()
                 self.assertEqual(summary.count("\n"), 5)
                 self.assertEqual(summary.count("NOT reproducible"), 1 if changed else 0)
-        with tempfile.TemporaryDirectory() as directory:
-            self.bundles(directory, "release")
-            self.assertNotEqual(self.run_script(script, directory, GITHUB_STEP_SUMMARY="summary").returncode, 0)
+        # A missing rebuild fails, except the macOS one that pull requests do not make.
+        for missing, event, passes in (("darwin-arm64", "pull_request", True), ("darwin-arm64", "push", False),
+                                       ("linux-arm64", "pull_request", False)):
+            with self.subTest(missing=missing, event=event), tempfile.TemporaryDirectory() as directory:
+                self.bundles(directory, "release")
+                self.bundles(directory, "rebuild")
+                shutil.rmtree(Path(directory, f"rebuild/rebuild-lxmf-vanity-{missing}"))
+                result = self.run_script(script, directory, GITHUB_STEP_SUMMARY="summary", GITHUB_EVENT_NAME=event)
+                self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
 
     def test_attestation_waits_for_every_check_and_the_advisories_of_the_commit(self):
         jobs = self.workflows["build-binaries"]["jobs"]
