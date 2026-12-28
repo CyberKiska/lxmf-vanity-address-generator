@@ -10,7 +10,7 @@ overrides unset. No identities are written.
 
 ```sh
 set -eu
-export RUSTUP_TOOLCHAIN=1.100.1
+export RUSTUP_TOOLCHAIN=1.101.0
 tmp=$(mktemp -d)
 for build in baseline candidate; do
     if [ "$build" = baseline ]; then rev=1a96c06; else rev=e9d598f; fi
@@ -158,7 +158,7 @@ exact transitive versions offline. It leaves the workspace and lock untouched.
 
 ```sh
 set -eu
-export RUSTUP_TOOLCHAIN=1.100.1
+export RUSTUP_TOOLCHAIN=1.101.0
 lab=$(mktemp -d)
 mkdir "$lab/src"
 cp scripts/bench_crypto.rs "$lab/src/main.rs"

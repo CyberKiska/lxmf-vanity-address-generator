@@ -52,7 +52,7 @@ Platforms:
   the Visual C++ runtime installed has not been tested.
 
 Build from source with the Rust toolchain that `rust/rust-toolchain.toml` pins
-(1.100.1; `rustup` selects it automatically), from the release tag:
+(1.101.0; `rustup` selects it automatically), from the release tag:
 
 ```bash
 git clone --branch v2.0.2 https://github.com/CyberKiska/lxmf-vanity-address-generator.git
