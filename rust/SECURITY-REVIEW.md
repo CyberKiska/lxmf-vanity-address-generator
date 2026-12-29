@@ -118,8 +118,10 @@ cargo run --release --locked -p lxmf-vanity-ct-timing
 Check that the tree includes `core_hint_black_box`. The timing package depends on `subtle`
 directly, so it gets the CLI's barrier whether it is built alone or with the CLI.
 
-The tool times X25519 base multiplication, Ed25519 key generation and the export
-encoders on a fixed input against random inputs (10^6 measurements each) and reports Welch's `|t|`.
+The tool times X25519 base multiplication, Ed25519 key generation (single, and the search's batch of
+`SEED_BATCH` keys) and the export encoders on a fixed input against random inputs (10^6 measurements
+each; 10^6 / `SEED_BATCH` for the batch, which holds that many keys per measurement) and reports
+Welch's `|t|`.
 It fails above 10, and also fails if its deliberately leaky control is *not* detected. Run it three
 times. A failure that repeats is a finding to investigate; one that does not repeat is noise, but
 record it. The encoders are compiled into this tool from the same source file, so their machine

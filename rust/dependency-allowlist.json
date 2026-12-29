@@ -24,6 +24,7 @@
     "lxmf-vanity-ct-timing": [
       "ed25519-dalek",
       "getrandom",
+      "lxmf-vanity-core",
       "subtle",
       "x25519-dalek",
       "zeroize"

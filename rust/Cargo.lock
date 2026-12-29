@@ -184,6 +184,7 @@ version = "2.0.2"
 dependencies = [
  "ed25519-dalek",
  "getrandom",
+ "lxmf-vanity-core",
  "subtle",
  "x25519-dalek",
  "zeroize",
