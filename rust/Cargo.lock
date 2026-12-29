@@ -170,6 +170,7 @@ dependencies = [
 name = "lxmf-vanity-core"
 version = "2.0.2"
 dependencies = [
+ "curve25519-dalek",
  "ed25519-dalek",
  "sha2",
  "subtle",

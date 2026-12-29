@@ -184,12 +184,26 @@ impl Identity {
         self.refresh_signing_half();
     }
 
+    /// Like [`Identity::rederive_signing_half`], with the Ed25519 public key of
+    /// `new_seed` already computed by the caller (in a batch). A wrong key is
+    /// caught by [`Identity::verify_consistency`] before anything is saved.
+    pub fn install_signing_half(&mut self, new_seed: &[u8; 32], ed25519_public: &[u8; 32]) {
+        self.ed25519_seed = *new_seed;
+        self.ed25519_public = *ed25519_public;
+        self.refresh_hashes();
+    }
+
     /// Everything that depends on `ed25519_seed` and the X25519 public key.
     fn refresh_signing_half(&mut self) {
         // `SigningKey` zeroizes itself when dropped at the end of this block.
         self.ed25519_public = SigningKey::from_bytes(&self.ed25519_seed)
             .verifying_key()
             .to_bytes();
+        self.refresh_hashes();
+    }
+
+    /// The identity hash and address of the two current public keys.
+    fn refresh_hashes(&mut self) {
         let mut public = [0u8; 64];
         public[..32].copy_from_slice(&self.x25519_public);
         public[32..].copy_from_slice(&self.ed25519_public);

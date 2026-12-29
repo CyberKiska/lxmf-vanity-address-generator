@@ -10,6 +10,7 @@ license-file.workspace = true
 [dependencies]
 x25519-dalek.workspace = true
 ed25519-dalek.workspace = true
+curve25519-dalek.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 zeroize.workspace = true
