@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 ed25519-dalek.workspace = true
+lxmf-vanity-core.workspace = true
 getrandom.workspace = true
 # Unused in code: gives this tool the CLI's subtle features (the shipped barrier) when built alone.
 subtle.workspace = true

@@ -34,6 +34,8 @@
 
 use core::fmt;
 
+use curve25519_dalek::edwards::EdwardsPoint;
+use ed25519_dalek::hazmat::ExpandedSecretKey;
 use zeroize::Zeroize;
 
 use crate::entropy::{EntropyError, EntropySource};
@@ -42,8 +44,10 @@ use crate::identity::{CandidateInput, Identity};
 /// Go's `defaultSegmentLength` (`1 << 16`).
 pub const DEFAULT_SEGMENT_LENGTH: u32 = 1 << 16;
 
-/// Bound on seeds waiting in memory. On macOS 8 and 64 measured the same
-/// (rust/BENCHMARKS.md), so fewer secrets wait there.
+/// Bound on seeds waiting in memory, and the batch size for Ed25519 public
+/// keys. On macOS 8 and 64 measured the same before keys were batched
+/// (rust/BENCHMARKS.md); 64 is now about 4% faster there in isolation, and 8
+/// still keeps fewer secrets waiting.
 pub const SEED_BATCH: usize = if cfg!(target_os = "macos") { 8 } else { 64 };
 
 /// How candidates share entropy.
@@ -115,6 +119,8 @@ pub struct CandidateGenerator {
     /// Receive the 32 bytes of later candidates. `seeds[used..filled]` are
     /// still waiting; each is wiped right after use, the rest are zero.
     seeds: [[u8; 32]; SEED_BATCH],
+    /// Ed25519 public keys of `seeds[..filled]`, computed together at refill.
+    publics: [[u8; 32]; SEED_BATCH],
     used: usize,
     filled: usize,
     /// The current candidate. Before the first one, and after a wipe, it is
@@ -130,6 +136,7 @@ impl CandidateGenerator {
             left: 0,
             input: CandidateInput::zeroed(),
             seeds: [[0; 32]; SEED_BATCH],
+            publics: [[0; 32]; SEED_BATCH],
             used: 0,
             filled: 0,
             slot: Self::blank(),
@@ -182,13 +189,15 @@ impl CandidateGenerator {
                     if let Err(error) = source.fill(self.seeds[..count].as_flattened_mut()) {
                         return Err(self.fail(error));
                     }
+                    self.publics = batch_publics(&self.seeds, count);
                     self.used = 0;
                     self.filled = count;
                 }
                 // Go reads the seed straight into the identity; the seed
                 // buffer is the one extra copy, wiped right after.
                 let seed = &mut self.seeds[self.used];
-                self.slot.rederive_signing_half(seed);
+                self.slot
+                    .install_signing_half(seed, &self.publics[self.used]);
                 seed.zeroize();
                 self.used = self.used.saturating_add(1);
                 self.left = rest;
@@ -218,6 +227,7 @@ impl CandidateGenerator {
         self.used = 0;
         self.filled = 0;
         self.seeds.as_flattened_mut().zeroize();
+        self.publics.as_flattened_mut().zeroize();
     }
 
     /// Wipes every buffer and forgets the segment.
@@ -227,6 +237,22 @@ impl CandidateGenerator {
         // Drop wipes the previous identity before the slot is reused.
         self.slot = Self::blank();
     }
+}
+
+/// The Ed25519 public keys of the first `count` seeds, sharing one constant-time
+/// field inversion (Montgomery's trick in `compress_batch`). Each key keeps its
+/// own seed and scalar. Unused slots hold the identity point and are not read.
+/// Does not allocate. Public for the timing check in `tools/ct_timing`.
+pub fn batch_publics(seeds: &[[u8; 32]; SEED_BATCH], count: usize) -> [[u8; 32]; SEED_BATCH] {
+    let mut points = [EdwardsPoint::default(); SEED_BATCH];
+    for (point, seed) in points.iter_mut().zip(seeds.iter().take(count)) {
+        // Same table multiplication as `SigningKey::from_bytes`. The expanded
+        // key zeroizes itself when dropped.
+        *point = EdwardsPoint::mul_base(&ExpandedSecretKey::from(seed).scalar);
+    }
+    let publics = EdwardsPoint::compress_batch(&points).map(|p| p.to_bytes());
+    points.zeroize();
+    publics
 }
 
 impl Drop for CandidateGenerator {
@@ -291,6 +317,31 @@ mod tests {
         assert!(generator.next_of(&source, 99).is_ok());
         assert_eq!((generator.used, generator.filled), (1, SEED_BATCH));
         generator
+    }
+
+    /// Distinct bytes for every position in the stream.
+    #[derive(Default)]
+    struct Counter(core::sync::atomic::AtomicU64);
+
+    impl EntropySource for Counter {
+        fn fill(&self, buf: &mut [u8]) -> Result<(), EntropyError> {
+            for b in buf {
+                let n = self.0.fetch_add(1, Ordering::Relaxed);
+                *b = (n.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as u8;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn batched_public_keys_match_a_fresh_derivation() {
+        // Partial batches, segment boundaries and full batches.
+        let source = Counter::default();
+        let mut generator = Generator::new(Mode::Segmented { length: 150 }).unwrap();
+        for left in (1..=400_u64).rev() {
+            let candidate = generator.next_of(&source, left % 70 + 1).unwrap();
+            assert!(candidate.verify_consistency().is_ok());
+        }
     }
 
     #[test]

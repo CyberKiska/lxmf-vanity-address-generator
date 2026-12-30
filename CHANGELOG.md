@@ -2,6 +2,14 @@
 
 All notable user-visible changes are recorded here.
 
+## v2.0.3
+
+### Changed
+
+- Faster segmented search. The generator computes the Ed25519 public keys of each batch of fresh seeds (8 on macOS, 64 elsewhere) together, with one constant-time field inversion for the batch instead of one per candidate. Every candidate still gets its own seed from the operating system, and the winning identity is re-derived the usual way before it is saved. In [paired measurements](rust/BENCHMARKS.md#rust-11010-and-batched-ed25519-keys-2026-12-30) on an Apple M1 the segmented search ran 1.26 to 1.34 times as fast with one and eight workers. Independent mode is unchanged.
+- The Rust toolchain is 1.101.0 (was 1.100.1). The constant-time review of the generated code and the statistical timing check were repeated for it and for the new code (see [rust/SECURITY-REVIEW.md](rust/SECURITY-REVIEW.md)); the timing tool now also times the batched derivation.
+- The identity file format, JSON output, flags and exit statuses are unchanged.
+
 ## v2.0.2
 
 ### Fixed

@@ -36,7 +36,7 @@ superset of what one target compiles. "reviewed" is the flag in
 | curve25519-dalek-derive | 0.1.1 | MIT/Apache-2.0 | build only | proc-macro (reviewed) | linux-amd64, windows-amd64 | none |
 | digest | 0.11.3 | MIT OR Apache-2.0 | linked | none | all | alloc, block-api, default, oid |
 | ed25519 | 3.0.0 | Apache-2.0 OR MIT | linked | none | all | none |
-| ed25519-dalek | 3.0.0 | BSD-3-Clause | linked | none | all | default, fast, zeroize |
+| ed25519-dalek | 3.0.0 | BSD-3-Clause | linked | none | all | default, fast, hazmat, zeroize |
 | errno | 0.3.15 | MIT OR Apache-2.0 | linked | none | linux-amd64, linux-arm64, darwin-arm64 | default, std |
 | getrandom | 0.4.4 | MIT OR Apache-2.0 | linked | build-script (reviewed) | all | none |
 | hybrid-array | 0.4.16 | MIT OR Apache-2.0 | linked | none | all | none |

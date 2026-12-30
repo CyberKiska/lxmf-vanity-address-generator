@@ -29,6 +29,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use ed25519_dalek::SigningKey;
+use lxmf_vanity_core::generator::{SEED_BATCH, batch_publics};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 /// Measurements per operation, split about evenly between the two classes.
@@ -202,6 +203,16 @@ fn run(out: &mut impl Write, samples: usize) -> Result<bool, Failure> {
     let ed25519 = measure(samples, |input: &[u8; 32]| {
         black_box(SigningKey::from_bytes(input).verifying_key());
     })?;
+    // The search's batched derivation. One sample holds SEED_BATCH keys, so fewer samples give
+    // about the same sensitivity to a per-key difference.
+    let mut seeds = [[0u8; 32]; SEED_BATCH];
+    let batched = measure(
+        samples.div_ceil(SEED_BATCH),
+        |input: &[u8; 32 * SEED_BATCH]| {
+            seeds.as_flattened_mut().copy_from_slice(input);
+            black_box(batch_publics(black_box(&seeds), SEED_BATCH));
+        },
+    )?;
     // 64 bytes as an identity file; the capacity is reserved once, as the sidecar does.
     let mut text = Vec::with_capacity(512);
     let encoders = measure(samples, |input: &[u8; 64]| {
@@ -216,6 +227,7 @@ fn run(out: &mut impl Write, samples: usize) -> Result<bool, Failure> {
     for (name, measured) in [
         ("x25519 base multiplication", x25519),
         ("ed25519 key generation", ed25519),
+        ("ed25519 batched key generation", batched),
         ("export encoders (base64url, base32, hex)", encoders),
     ] {
         if report(out, name, measured)? > THRESHOLD {

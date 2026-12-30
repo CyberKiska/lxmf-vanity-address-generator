@@ -10,7 +10,7 @@ overrides unset. No identities are written.
 
 ```sh
 set -eu
-export RUSTUP_TOOLCHAIN=1.100.1
+export RUSTUP_TOOLCHAIN=1.101.0
 tmp=$(mktemp -d)
 for build in baseline candidate; do
     if [ "$build" = baseline ]; then rev=1a96c06; else rev=e9d598f; fi
@@ -110,6 +110,60 @@ about 2.5% with one worker. The same candidate with `SEED_BATCH = 64` on macOS
 gave ratios of 0.990 to 1.010 against eight, and every interval but one
 (segmented B with 8 workers, 1.005–1.113, after one slow baseline run) contains 1.
 
+### Rust 1.101.0 and batched Ed25519 keys, 2026-12-30
+
+Apple M1 (4 performance and 4 efficiency cores), macOS 27.2.1, **on battery, not idle**
+(load average 5 to 13, mostly other processes). Same procedure, `--workers 1 8 --pairs 6
+--pause 0.5 --seconds 1.5`, with rustc 1.101.0 for both builds. The baseline is `da1645e`, the
+v2.0.2 code with the new toolchain pin. The candidate is `a5c05b8`, the v2.0.3 code before the
+version change. It computes the Ed25519 public keys of each seed refill together and shares one
+field inversion (`compress_batch`).
+
+| Generator | Workload | Workers | Baseline/s | Candidate/s | Ratio | 95% CI |
+|---|---|---:|---:|---:|---:|---:|
+| segmented | A | 1 | 88,364 | 118,024 | 1.335 | 1.304–1.340 |
+| segmented | B | 1 | 88,383 | 117,232 | 1.326 | 1.313–1.352 |
+| segmented | A | 8 | 440,810 | 574,749 | 1.310 | 1.295–1.377 |
+| segmented | B | 8 | 434,140 | 548,427 | 1.263 | 1.221–1.288 |
+| independent | A | 1 | 44,226 | 44,237 | 1.000 | 1.000–1.001 |
+| independent | B | 1 | 44,084 | 44,074 | 1.000 | 0.999–1.005 |
+| independent | A | 8 | 145,614 | 120,042 | 0.801 | 0.615–1.253 |
+| independent | B | 8 | 198,721 | 210,852 | 1.057 | 1.007–1.158 |
+
+The candidate was faster in all six pairs of every segmented cell. Independent mode runs the
+same code in both builds. Its one-worker cells are 1.000, and its eight-worker cells show the
+background load: rates are far below the idle 222K above, and one interval spans 0.6 to 1.3.
+The isolated cost per key agrees: the timing tool measured 11.0 µs through `SigningKey` and
+65.3 µs for a batch of eight (8.2 µs per key), ×1.35. A research run of the same patch on a
+two-vCPU GitHub Codespaces Xeon Platinum 8370C (x86-64, rustc 1.100.1, batches of 64) gave ×1.29
+with one worker and ×1.19 with two.
+
+For the toolchain alone, v2.0.2 built with rustc 1.100.1 was compared with `da1645e` built with
+1.101.0 (`--pairs 4 --seconds 1`). With one worker the ratios were 1.000 (0.994–1.001) and 0.998
+(0.987–1.002) for segmented A and B, and 1.000 (0.897–1.053) and 0.997 (0.993–1.004) for
+independent A and B. Load dominated the eight-worker cells. A first run gave segmented B 0.884
+(0.798–0.998). A repeat with eight pairs at load average 11 to 17 gave 0.983, 1.010, 1.047 and
+1.060, with intervals between 0.73 and 1.20. No consistent difference appeared. Repeat eight
+workers on an idle machine.
+
+The [earlier note on batch compression](#experiments-outside-the-cli) listed what shipping it
+would need:
+
+- **APIs:** curve25519-dalek 5.1.0, already locked, becomes a direct dependency. ed25519-dalek
+  enables `hazmat` for the expanded secret key.
+- **Storage:** one array of `SEED_BATCH` points during a refill, 1.25 KiB on macOS and 10 KiB
+  elsewhere, zeroized afterwards. The public keys take 32 bytes per waiting seed and are wiped
+  with the segment.
+- **Cancellation latency:** workers check the stop flag before each candidate, and a refill
+  candidate now derives the whole batch first. That adds about 65 µs on the M1 (8 keys) and,
+  from the Xeon timings, about 0.85 ms for 64 keys.
+- **Startup and winner checks:** unchanged. A winner is re-derived through `SigningKey` before
+  it is saved, so a wrong batched key would stop the save instead of writing a wrong identity.
+  The startup self-test covers the single derivation. Unit tests cover the batch across partial
+  batches and segment boundaries.
+- **Batch size:** a batch of 64 costs about 4% less per key than 8 on the M1 in isolation.
+  macOS keeps 8 so that fewer seeds wait in memory.
+
 ## Which changes matter?
 
 A preliminary one-worker screen varied one setting at a time on the baseline.
@@ -158,7 +212,7 @@ exact transitive versions offline. It leaves the workspace and lock untouched.
 
 ```sh
 set -eu
-export RUSTUP_TOOLCHAIN=1.100.1
+export RUSTUP_TOOLCHAIN=1.101.0
 lab=$(mktemp -d)
 mkdir "$lab/src"
 cp scripts/bench_crypto.rs "$lab/src/main.rs"
@@ -195,12 +249,9 @@ fills. The probe uses the **baseline** barrier.
 | OS fill, 32 / 64 / 256 / 2,048 bytes | 1,057 / 1,058 / 1,089 / 8,844 |
 
 - [Batch compression](https://docs.rs/curve25519-dalek/5.1.0/curve25519_dalek/edwards/struct.EdwardsPoint.html#method.compress_batch)
-  amortizes one field inversion. This is the most promising follow-up. These are
-  isolated key timings and cannot be added to the CLI speedup. Shipping this
-  prototype would require a direct curve dependency, expanded-secret API access,
-  additional intermediate point storage and a review of cancellation latency,
-  wiping and the startup and winner checks. First benchmark 4–8 lanes with
-  partial tails, segment boundaries and the selected barrier.
+  amortizes one field inversion. v2.0.3 ships it; see
+  [Rust 1.101.0 and batched Ed25519 keys](#rust-11010-and-batched-ed25519-keys-2026-12-30)
+  for the end-to-end result and for how the items this note listed were handled.
 - Radix-32 increases the constant-time table scan cost. The baseline table
   remains a good fit. Scalar walks cannot recover the required [Ed25519 seed](https://www.rfc-editor.org/rfc/rfc8032#section-5.1.5)
   for a matching point. Recombining key pairs would reuse signing seeds.
